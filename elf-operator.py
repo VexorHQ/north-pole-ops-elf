@@ -57,7 +57,8 @@ def main() -> int:
     print(f"operator: policy [{policy.get('fingerprint')}] allowlist "
           f"{policy['allow_apps']} min saving "
           f"${policy.get('min_saving_month', 0)}/month quiet "
-          f"{policy.get('quiet_hours_utc')}")
+          f"{policy.get('quiet_hours_utc')} budget "
+          f"${policy.get('budget_month', 0)}/month")
     if policy.get("_quiet_now"):
         print("operator: quiet hours in effect; not stopping anything.")
         return 0

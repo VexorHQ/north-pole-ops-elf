@@ -243,3 +243,80 @@ for kind in ("journal", "alerts", "costs"):
 assert "m-sin" in agent.export_csv("costs", rec8).decode()
 print("ROUND8 TESTS PASS", w["current_run_rate_month"],
       acts[("stop", "m-sin")]["simulated_run_rate_month"])
+
+# --- Round 9: budget guard, timeline, resilience ---
+fleet9 = [
+    {"name": "vexor-elf-workshop", "status": "suspended",
+     "volumes": [{"id": "v1", "name": "elf_toys", "size_gb": 1,
+                  "region": "sin", "attached_machine_id": "gone"}],
+     "machines": [{"id": "m1", "state": "stopped", "region": "sin",
+                   "updated_at": old_iso,
+                   "guest": {"cpu_kind": "shared", "cpus": 1,
+                             "memory_mb": 256}, "rootfs_gb": 0.3},
+                  {"id": "m2", "state": "stopped", "region": "iad",
+                   "updated_at": old_iso,
+                   "guest": {"cpu_kind": "shared", "cpus": 1,
+                             "memory_mb": 512}, "rootfs_gb": 0.3}]},
+    {"name": "vexor-elf-toyshop", "status": "suspended", "volumes": [],
+     "machines": [{"id": "m3", "state": "stopped", "region": "fra",
+                   "updated_at": old_iso,
+                   "guest": {"cpu_kind": "shared", "cpus": 1,
+                             "memory_mb": 256}, "rootfs_gb": 0.3}]},
+]
+fc9 = {"scenarios": {"stay": {"projected_month_total": 0.04}}}
+for budget, level in ((1.00, "ok"), (0.50, "notice"), (0.30, "warning"),
+                      (0.25, "exceeded"), (0.0, "disabled")):
+    g = agent.budget_guard(fleet9, fc9, {"budget_month": budget}, [])
+    assert g["level"] == level, (budget, g)
+g9 = agent.budget_guard(fleet9, fc9, {"budget_month": 0.50}, [])
+assert g9["run_rate_month"] == 0.27 and g9["thresholds_crossed_pct"] == [50]
+assert g9["next_threshold_pct"] == 80 and g9["headroom_month"] == 0.23
+assert any(r["saves_month"] == 0.15 for r in g9["recommendations"]), g9
+assert "Budget guard [notice]" in agent.brief(
+    fleet9, [], "test", forecast=None, budget=g9)
+# journal only on level/budget change, not every patrol
+c1 = agent.journal_budget_change(g9)
+assert c1 and "budget guard [notice]" in c1
+assert agent.journal_budget_change(g9) is None
+g9b = agent.budget_guard(fleet9, fc9, {"budget_month": 0.25}, [])
+assert "exceeded" in agent.journal_budget_change(g9b)
+# policy budget clamped + fingerprinted
+try:
+    pol_path.write_text(_json.dumps({"budget_month": -5,
+                                     "allow_apps": ["vexor-elf-workshop"]}))
+    assert agent.load_policy()["budget_month"] == 0.0
+finally:
+    pol_path.write_text(orig_pol)
+# timeline merges + filters
+tl = agent.timeline()
+assert tl["total_matching"] >= 3 and tl["events"], tl
+assert all(e["kind"] == "alert" for e in
+           agent.timeline(kind="alert")["events"])
+assert agent.timeline(app="no-such-app-xyz")["events"] == []
+assert tl["events"] == sorted(tl["events"], key=lambda e: e["at"] or "",
+                              reverse=True)
+# rate limit: heavy endpoints capped, light ones never
+agent._RATE_HITS.clear()
+limit = agent.RATE_LIMIT_PER_MIN
+results = [agent.rate_limited("203.0.113.9", "/api/whatif")
+           for _ in range(limit + 5)]
+assert results[:limit] == [False] * limit and all(results[limit:])
+assert agent.rate_limited("203.0.113.9", "/healthz") is False
+assert agent.rate_limited("203.0.113.10", "/api/export.json") is False
+agent._RATE_HITS.clear()
+# concurrent patrols serialize: journal grows by exactly N, no torn lines
+import threading as _th
+before = len(agent.JOURNAL.read_text().splitlines())
+threads = [_th.Thread(target=agent.patrol, kwargs={"force_demo": True})
+           for _ in range(6)]
+[t.start() for t in threads]; [t.join() for t in threads]
+lines = agent.JOURNAL.read_text().splitlines()
+assert len(lines) == before + 6, (before, len(lines))
+for line in lines:
+    _json.loads(line)
+_json.loads(agent.SNAPSHOT.read_text())
+dash9 = agent.dashboard({**second, "alerts": [], "actions": [],
+                         "budget": g9, "forecast": fc if False else None})
+assert "Budget guard (50/80/100%)" in dash9 and "/timeline" in dash9
+print("ROUND9 TESTS PASS", g9["level"], g9["pct_of_budget"],
+      tl["total_matching"], limit)

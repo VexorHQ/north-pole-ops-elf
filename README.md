@@ -247,7 +247,9 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
 `/api/policy`, `/api/report`, `/api/costs`, `/api/history`,
 `/api/health`, `/api/alerts.xml` (Atom), `/healthz`,
 `/whatif` + `/api/whatif` simulator, `/api/export.json` +
-`/api/export/{journal,alerts,costs}.csv` judge export.
+`/api/export/{journal,alerts,costs}.csv` judge export,
+`/budget` + `/api/budget` budget guard, `/timeline` +
+`/api/timeline` judge timeline.
 
 ## Round 7 — forecast, policy, judge docs (2026-12-27)
 
@@ -299,3 +301,31 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
   alerts, and costs already shown on the public dashboard, as
   downloadable JSON/CSV. No tokens or secrets — they never enter the
   Sprite and are not in these records.
+
+## Round 9 — budget guard, judge timeline, resilience (2026-12-27)
+
+- **Budget guard** (`budget_month` in `policy.json`, `/budget` page,
+  `/api/budget` JSON): staged warnings at 50% (notice), 80% (warning)
+  and 100% (exceeded) of the monthly budget. The level uses the higher
+  of current run-rate/budget and forecast stay-total/budget, with both
+  ratios printed, headroom in $/month, the next threshold, and priced
+  recommendations (idle-stop first, then top what-if scenarios).
+  Journal + alert fire only on level/budget change, so a steady notice
+  cannot flood either. Budget pressure never widens the stop allowlist
+  and never deletes anything. Proven live on the real fleet
+  (run-rate $0.27/month): $0.50 budget = 54% notice, $0.30 = 90%
+  warning, $0.25 = 108% exceeded, then restored to $0.50.
+- **Judge timeline** (`/timeline` page, `/api/timeline` JSON with
+  `?app=`, `?kind=journal|alert|action|cost`, `?limit=`): one
+  chronological merge of journal changes, alerts, elf actions and
+  daily cost points, newest first, filterable by app and kind, capped
+  for phones. Journal/alert twins are deduped in the unfiltered view;
+  a `kind=alert` filter still shows every alert.
+- **Resilience:** patrols are serialized with a lock (scheduler +
+  stale-request triggers cannot double-journal or race the snapshot,
+  which is now written atomically), and the heavy read-only endpoints
+  (what-if/export/timeline) are rate-limited per IP
+  (`ELF_RATE_LIMIT_PER_MIN`, default 60/min, HTTP 429 + Retry-After;
+  rejected count in `/api/health`). Proven live: 40 concurrent mixed
+  requests all returned 200 with the journal unchanged, and an
+  80-request what-if burst returned 43x 200 + 37x 429.

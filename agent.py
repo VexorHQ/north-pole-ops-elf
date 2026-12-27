@@ -77,6 +77,17 @@ HEALTH = STATE_DIR / "health.json"
 POLICY_FILE = Path(os.environ.get(
     "ELF_POLICY_FILE", Path(__file__).parent / "policy.json"))
 POLICY_HISTORY = STATE_DIR / "policy-history.jsonl"
+# Round 9 (budget guard + judge timeline + resilience): a monthly budget
+# in the policy with 50/80/100% staged warnings, one chronological
+# timeline of journal/alerts/actions/costs, and rate limits + a patrol
+# lock so public traffic cannot spam the connector or the journal.
+BUDGET_STATE = STATE_DIR / "budget-state.json"
+RATE_LIMIT_PER_MIN = int(os.environ.get("ELF_RATE_LIMIT_PER_MIN", "60"))
+PATROL_LOCK = threading.Lock()
+_RATE_LOCK = threading.Lock()
+_RATE_HITS: dict[str, list[float]] = {}
+_RATE_REJECTED = {"count": 0}
+_RESPONSE_CACHE: dict[str, tuple[float, bytes, str]] = {}
 GAP_SECONDS = int(os.environ.get("ELF_GAP_SECONDS", str(int(POLL_SECONDS * 1.5))))
 RETRY_ATTEMPTS = int(os.environ.get("ELF_RETRY_ATTEMPTS", "3"))
 
@@ -396,6 +407,7 @@ def default_policy() -> dict:
     return {"version": 1, "idle_seconds": IDLE_SECONDS,
             "allow_apps": sorted(ALLOW_APPS),
             "min_saving_month": 0.10, "quiet_hours_utc": None,
+            "budget_month": 0.50,
             "action_mode": ACTION_MODE}
 
 
@@ -419,6 +431,10 @@ def load_policy() -> dict:
                 raw.get("idle_seconds", pol["idle_seconds"]))))
             pol["min_saving_month"] = max(0.0, float(
                 raw.get("min_saving_month", pol["min_saving_month"])))
+            # Budget guard (round 9): monthly $ budget, clamped sane.
+            # 0 disables the guard; it never widens any allowlist.
+            pol["budget_month"] = min(100000.0, max(0.0, float(
+                raw.get("budget_month", pol["budget_month"]))))
             if isinstance(raw.get("allow_apps"), list):
                 pol["allow_apps"] = sorted(
                     {str(a) for a in raw["allow_apps"]} & ALLOW_APPS)
@@ -448,6 +464,7 @@ def load_policy() -> dict:
     pol["fingerprint"] = hashlib.sha256(json.dumps(
         {k: pol[k] for k in ("version", "idle_seconds", "allow_apps",
                              "min_saving_month", "quiet_hours_utc",
+                             "budget_month",
                              "action_mode")}, sort_keys=True).encode()).hexdigest()[:12]
     return pol
 
@@ -485,18 +502,23 @@ def journal_policy_change(policy: dict) -> str | None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     entry = {"at": now_iso(), **{k: policy[k] for k in (
         "fingerprint", "version", "idle_seconds", "allow_apps",
-        "min_saving_month", "quiet_hours_utc", "action_mode", "source")}}
+        "min_saving_month", "quiet_hours_utc", "budget_month",
+        "action_mode", "source")}}
     with POLICY_HISTORY.open("a") as fh:
         fh.write(json.dumps(entry) + "\n")
     if last is None:
         return (f"policy loaded ({policy['source']}): idle>={policy['idle_seconds']}s, "
                 f"allowlist {policy['allow_apps']}, min saving "
                 f"${policy['min_saving_month']:.2f}/month, quiet hours "
-                f"{policy['quiet_hours_utc']}, mode {policy['action_mode']}")
+                f"{policy['quiet_hours_utc']}, budget "
+                f"${policy.get('budget_month', 0):.2f}/month, mode "
+                f"{policy['action_mode']}")
     return (f"policy changed {last.get('fingerprint')} -> {policy['fingerprint']}: "
             f"idle>={policy['idle_seconds']}s, allowlist {policy['allow_apps']}, "
             f"min saving ${policy['min_saving_month']:.2f}/month, quiet hours "
-            f"{policy['quiet_hours_utc']}, mode {policy['action_mode']}")
+            f"{policy['quiet_hours_utc']}, budget "
+            f"${policy.get('budget_month', 0):.2f}/month, mode "
+            f"{policy['action_mode']}")
 
 
 def cost_forecast(fleet: list[dict], records: list[dict] | None = None,
@@ -952,6 +974,187 @@ def whatif(fleet: list[dict], app: str | None = None,
             "source": PRICE_SOURCE}
 
 
+def budget_guard(fleet: list[dict], forecast: dict | None = None,
+                 policy: dict | None = None,
+                 idle: list[dict] | None = None) -> dict:
+    """Round 9: monthly budget guard with staged 50/80/100% warnings.
+
+    The guard compares BOTH the current run-rate ($/month if nothing
+    changes) and the forecast stay month-total against the policy
+    budget; the level is driven by whichever ratio is higher, and both
+    ratios are printed so nobody has to guess. It only warns and
+    recommends with dollars — stopping stays allowlist-only through the
+    existing idle path, and budget pressure never widens it.
+    """
+    policy = policy or load_policy()
+    budget = float(policy.get("budget_month") or 0)
+    run_rate = fleet_costs(fleet)["total_month"]
+    stay_total = None
+    if forecast:
+        stay_total = forecast["scenarios"]["stay"]["projected_month_total"]
+    if budget <= 0:
+        return {"enabled": False, "budget_month": budget,
+                "run_rate_month": run_rate, "level": "disabled",
+                "note": "budget_month is 0 in policy: guard disabled"}
+    run_pct = run_rate / budget * 100
+    fc_pct = (stay_total / budget * 100) if stay_total is not None else None
+    pct = max(run_pct, fc_pct or 0)
+    level = ("exceeded" if pct >= 100 else "warning" if pct >= 80 else
+             "notice" if pct >= 50 else "ok")
+    crossed = [t for t in (50, 80, 100) if pct >= t]
+    next_t = next((t for t in (50, 80, 100) if pct < t), None)
+    recs = []
+    idle_save = round(sum(x.get("saves_month") or 0 for x in (idle or [])), 2)
+    if idle_save > 0:
+        recs.append({"action": "stop idle allowlisted machines",
+                     "saves_month": idle_save,
+                     "note": "through the existing allowlist idle path only"})
+    for s in whatif(fleet)["scenarios"]:
+        if s["saves_month"] > 0 and len(recs) < 5:
+            recs.append({"action": f"{s['action']} {s['app']}/{s['target']}",
+                         "saves_month": s["saves_month"],
+                         "note": s["note"]})
+    if not recs:
+        recs.append({"action": "no saving scenario above $0 right now",
+                     "saves_month": 0.0,
+                     "note": "fleet is already stopped/asleep; starting a "
+                             "machine is what would spend the budget"})
+    return {
+        "enabled": True, "budget_month": round(budget, 2),
+        "run_rate_month": run_rate, "run_rate_pct_of_budget": round(run_pct, 1),
+        "forecast_stay_month_total": stay_total,
+        "forecast_pct_of_budget": round(fc_pct, 1) if fc_pct is not None else None,
+        "pct_of_budget": round(pct, 1), "level": level,
+        "thresholds_crossed_pct": crossed,
+        "next_threshold_pct": next_t,
+        "next_threshold_at_month": (round(budget * next_t / 100, 2)
+                                    if next_t else None),
+        "headroom_month": round(budget - run_rate, 2),
+        "recommendations": recs,
+        "assumptions": [
+            "level uses the higher of run-rate/budget and forecast "
+            "stay-total/budget; both ratios are shown",
+            "run-rate is $/month if the fleet stays exactly as-is "
+            f"({PRICE_SOURCE}; excludes egress/snapshots)",
+            "budget pressure never widens the stop allowlist and never "
+            "deletes anything; recommendations are priced what-ifs"],
+        "source": PRICE_SOURCE + "; policy budget_month",
+    }
+
+
+def journal_budget_change(guard: dict) -> str | None:
+    """Journal + alert only when the budget level (or budget itself)
+    changes, so a steady notice does not flood the journal/alerts."""
+    if not guard.get("enabled"):
+        return None
+    key = f"{guard['level']}|{guard['budget_month']}"
+    last = {}
+    try:
+        last = json.loads(BUDGET_STATE.read_text())
+    except Exception:
+        pass
+    if last.get("key") == key:
+        return None
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = BUDGET_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"key": key, "level": guard["level"],
+                               "budget_month": guard["budget_month"],
+                               "at": now_iso()}))
+    tmp.replace(BUDGET_STATE)
+    top = guard["recommendations"][0] if guard["recommendations"] else {}
+    return (f"budget guard [{guard['level']}]: run-rate "
+            f"${guard['run_rate_month']:.2f}/month is "
+            f"{guard['pct_of_budget']:.0f}% of the "
+            f"${guard['budget_month']:.2f}/month budget "
+            f"(thresholds crossed {guard['thresholds_crossed_pct'] or 'none'}); "
+            f"headroom ${guard['headroom_month']:.2f}/month; top "
+            f"recommendation: {top.get('action')} saves "
+            f"${top.get('saves_month', 0):.2f}/month")
+
+
+def timeline(app: str | None = None, kind: str | None = None,
+             limit: int = 200) -> dict:
+    """Round 9: one chronological judge timeline merging journal
+    changes, alerts, elf actions and daily cost points. Filters:
+    ?app= substring, ?kind= journal|alert|action|cost. Real records
+    only, newest first, capped so the page stays light on a phone."""
+    events = []
+    for r in journal_records(500):
+        for c in r.get("changes") or []:
+            events.append({"at": r.get("at"), "kind": "journal",
+                           "text": c})
+        for x in r.get("actions") or []:
+            events.append({
+                "at": r.get("at"), "kind": "action",
+                "text": f"elf {x.get('result')} {x.get('app')}/{x.get('id')} "
+                        f"idle {x.get('idle_seconds')}s saves "
+                        f"${x.get('saves_month')}/month"})
+        if r.get("gap_seconds"):
+            events.append({"at": r.get("at"), "kind": "journal",
+                           "text": f"patrol gap {r['gap_seconds']}s "
+                                   f"(Sprite asleep) catch-up"})
+        if r.get("error"):
+            events.append({"at": r.get("at"), "kind": "journal",
+                           "text": f"patrol failed "
+                                   f"({r['error'].get('kind')}): "
+                                   f"{r['error'].get('text')}"})
+    for a in reversed(recent_alerts(500)):
+        events.append({"at": a.get("at"), "kind": "alert",
+                       "text": f"[{a.get('kind')}] {a.get('text')}"})
+    for d in cost_history():
+        events.append({"at": d.get("at"), "kind": "cost",
+                       "text": f"daily run-rate {d['day']}: "
+                               f"${d['total_month']:.2f}/month "
+                               f"({d['apps']} app(s), {d['machines']} "
+                               f"machine(s))"})
+    # Journal change lines are also alerts; keep both kinds but drop
+    # exact same-second duplicates so the timeline does not stutter.
+    seen, unique = set(), []
+    for e in events:
+        k = (e["at"], e["text"].split("] ", 1)[-1])
+        # Dedupe journal/alert twins only in the unfiltered view; a
+        # kind=alert filter must still show every alert.
+        if k in seen and e["kind"] == "alert" and not kind:
+            continue
+        seen.add(k)
+        unique.append(e)
+    if app:
+        unique = [e for e in unique if app.lower() in e["text"].lower()]
+    if kind:
+        unique = [e for e in unique if e["kind"] == kind]
+    unique.sort(key=lambda e: e["at"] or "", reverse=True)
+    apps = sorted({a["name"] for a in
+                   (load_snapshot().get("fleet") or [])})
+    return {"generated_at": now_iso(), "read_only": True,
+            "filter": {"app": app, "kind": kind},
+            "apps": apps, "kinds": ["journal", "alert", "action", "cost"],
+            "total_matching": len(unique),
+            "events": unique[:max(1, min(limit, 500))],
+            "note": "merged from the Sprite journal, alerts file and "
+                    "daily cost history; newest first"}
+
+
+def rate_limited(client_ip: str, path: str) -> bool:
+    """Round 9 resilience: per-IP sliding-window limit on the heavy
+    read-only endpoints (what-if/export/timeline), so public traffic
+    cannot spam compute or the journal. Returns True if rejected."""
+    if not path.startswith(("/api/whatif", "/api/export", "/api/timeline",
+                            "/whatif", "/timeline")):
+        return False
+    now = time.time()
+    with _RATE_LOCK:
+        hits = [t for t in _RATE_HITS.get(client_ip, []) if now - t < 60]
+        if len(hits) >= RATE_LIMIT_PER_MIN:
+            _RATE_HITS[client_ip] = hits
+            _RATE_REJECTED["count"] += 1
+            return True
+        hits.append(now)
+        _RATE_HITS[client_ip] = hits
+        if len(_RATE_HITS) > 10000:  # bound memory under address churn
+            _RATE_HITS.clear()
+        return False
+
+
 def export_bundle(record: dict) -> dict:
     """Round 8: public judge export — journal/alerts/costs, no secrets.
 
@@ -970,6 +1173,9 @@ def export_bundle(record: dict) -> dict:
             "alerts": list(reversed(recent_alerts(500))),
             "policy": load_policy(),
             "forecast": record.get("forecast"),
+            "budget": record.get("budget") or budget_guard(
+                record.get("fleet", []), record.get("forecast")),
+            "timeline": timeline(limit=100),
             "whatif": whatif(record.get("fleet", []))}
 
 
@@ -1012,7 +1218,8 @@ def brief(fleet: list[dict], changes: list[str], source: str,
           anomaly_list: list[dict] | None = None,
           policy: dict | None = None,
           forecast: dict | None = None,
-          quiet_held: list[dict] | None = None) -> str:
+          quiet_held: list[dict] | None = None,
+          budget: dict | None = None) -> str:
     lines = [f"North Pole Ops Elf brief — {now_iso()} (source: {source})"]
     total = sum(len(a["machines"]) for a in fleet)
     running = sum(1 for a in fleet for m in a["machines"] if m["state"] == "started")
@@ -1077,7 +1284,9 @@ def brief(fleet: list[dict], changes: list[str], source: str,
             f"Policy [{policy['fingerprint']}] ({policy['source']}): "
             f"idle>={policy['idle_seconds']}s, allowlist {policy['allow_apps']}, "
             f"min saving ${policy['min_saving_month']:.2f}/month, quiet hours "
-            f"{policy['quiet_hours_utc']}, mode {policy['action_mode']}.")
+            f"{policy['quiet_hours_utc']}, budget "
+            f"${policy.get('budget_month', 0):.2f}/month, mode "
+            f"{policy['action_mode']}.")
     if forecast:
         sc = forecast["scenarios"]
         lines.append(
@@ -1094,6 +1303,22 @@ def brief(fleet: list[dict], changes: list[str], source: str,
             f"${sc['trend']['projected_month_total']:.2f} (slope "
             f"${forecast['trend_slope_month_per_day']:.2f}/month/day). "
             f"Pre-journal month cost excluded, see /api/forecast.")
+    if budget and budget.get("enabled"):
+        top = budget["recommendations"][0] if budget["recommendations"] else {}
+        lines.append(
+            f"Budget guard [{budget['level']}]: run-rate "
+            f"${budget['run_rate_month']:.2f}/month = "
+            f"{budget['run_rate_pct_of_budget']:.0f}% of "
+            f"${budget['budget_month']:.2f}/month budget; forecast stay "
+            f"${budget['forecast_stay_month_total']} month total = "
+            f"{budget['forecast_pct_of_budget']}% of budget; headroom "
+            f"${budget['headroom_month']:.2f}/month"
+            + (f"; next threshold {budget['next_threshold_pct']}% at "
+               f"${budget['next_threshold_at_month']:.2f}/month"
+               if budget.get("next_threshold_pct") else
+               "; all thresholds crossed")
+            + f". Top recommendation: {top.get('action')} saves "
+              f"${top.get('saves_month', 0):.2f}/month.")
     if alerts:
         lines.append("Alert: " + alerts[0]["text"])
     for x in (anomaly_list or [])[:5]:
@@ -1187,7 +1412,7 @@ def maybe_weekly_report() -> dict | None:
 
 
 
-def patrol(force_demo: bool = False) -> dict:
+def _patrol_once(force_demo: bool = False) -> dict:
     """One patrol, reliability-first (round 6).
 
     - Connector fetch retries with exponential backoff.
@@ -1249,9 +1474,12 @@ def patrol(force_demo: bool = False) -> dict:
         shown["anomalies"] = anomalies(fleet)
         shown["policy"] = load_policy()
         shown["forecast"] = cost_forecast(fleet, idle=[])
+        shown["budget"] = budget_guard(fleet, shown["forecast"],
+                                       shown["policy"], [])
         shown["brief"] = brief(fleet, changes, source, shown["traffic"], [], [],
                                recent_alerts(), health, shown["anomalies"],
-                               policy=shown["policy"], forecast=shown["forecast"])
+                               policy=shown["policy"], forecast=shown["forecast"],
+                               budget=shown["budget"])
         shown["costs"] = fleet_costs(fleet)
         return shown
 
@@ -1285,6 +1513,13 @@ def patrol(force_demo: bool = False) -> dict:
             actions.append({**x, **stop_machine(gateway, x["app"], x["id"])})
         else:
             actions.append({**x, "result": "would-stop (dry-run)"})
+    forecast = cost_forecast(
+        fleet, journal_records(500) + [{"at": now_iso(), "fleet": fleet}],
+        idle=idle)
+    budget = budget_guard(fleet, forecast, policy, idle)
+    budget_change = journal_budget_change(budget)
+    if budget_change:
+        changes = changes + [budget_change]
     alerts = make_alerts(changes, actions)
     report = maybe_weekly_report() if gateway else None
     anomaly_list = anomalies(fleet, journal_records() + [{"changes": changes, "fleet": fleet}])
@@ -1294,19 +1529,26 @@ def patrol(force_demo: bool = False) -> dict:
               "actions": actions, "traffic": traffic,
               "alerts": recent_alerts(), "health": health,
               "gap_seconds": gap, "anomalies": anomaly_list,
-              "policy": policy,
-              "forecast": cost_forecast(
-                  fleet, journal_records(500) + [{"at": now_iso(), "fleet": fleet}],
-                  idle=idle)}
+              "policy": policy, "forecast": forecast, "budget": budget}
     with JOURNAL.open("a") as fh:
         fh.write(json.dumps(record) + "\n")
-    SNAPSHOT.write_text(json.dumps(record, indent=2))
+    _tmp = SNAPSHOT.with_suffix(".tmp")
+    _tmp.write_text(json.dumps(record, indent=2))
+    _tmp.replace(SNAPSHOT)  # atomic: concurrent readers never see torn JSON
     record["brief"] = brief(fleet, changes, source, traffic, idle, actions,
                             recent_alerts(), health, anomaly_list,
-                            policy=policy, forecast=record["forecast"],
-                            quiet_held=quiet_held)
+                            policy=policy, forecast=forecast,
+                            quiet_held=quiet_held, budget=budget)
     record["costs"] = fleet_costs(fleet)
     return record
+
+
+def patrol(force_demo: bool = False) -> dict:
+    """Round 9 resilience: scheduler + stale-request patrols are
+    serialized, so concurrent triggers cannot double-journal or race
+    the snapshot. Readers keep serving the last snapshot meanwhile."""
+    with PATROL_LOCK:
+        return _patrol_once(force_demo)
 
 SVG_TREE = ('<svg width="34" height="34" viewBox="0 0 24 24" fill="none" '
             'aria-hidden="true"><path d="M12 2l4 6h-2.5L18 14h-3l3.5 5H5.5L9 14H6l4.5-6H8z" '
@@ -1354,7 +1596,8 @@ def cost_chart(points: list[dict]) -> str:
 NAV = ("<nav class=nav aria-label='Elf pages'>"
        "<a href='/'>Dashboard</a><a href='/try'>Try the elf</a>"
        "<a href='/report'>Savings report</a><a href='/policy'>Policy</a>"
-       "<a href='/whatif'>What-if</a><a href='/history'>History</a>"
+       "<a href='/whatif'>What-if</a><a href='/budget'>Budget</a>"
+       "<a href='/timeline'>Timeline</a><a href='/history'>History</a>"
        "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
 PAGE_CSS = ("*{box-sizing:border-box}body{font-family:Georgia,serif;"
             "background:#fff8e7;color:#33241a;padding:1rem;max-width:860px;"
@@ -1458,6 +1701,32 @@ def dashboard(record: dict) -> str:
         f"mode <b>{policy['action_mode']}</b></li></ul>"
         f"<p class=src>Read-only for the public: <a href='/policy'>policy page</a> · "
         f"<a href='/api/policy'>JSON</a>. Changes are journaled.</p>")
+    budget = record.get("budget") or budget_guard(
+        record.get("fleet", []), forecast, policy, record.get("idle"))
+    if budget.get("enabled"):
+        brecs = "".join(
+            f"<li>{html.escape(r['action'])} — saves "
+            f"${r['saves_month']:.2f}/month</li>"
+            for r in budget["recommendations"])
+        budget_html = (
+            f"<p>Level <b>[{html.escape(budget['level'])}]</b> · run-rate "
+            f"<b>${budget['run_rate_month']:.2f}/month</b> = "
+            f"<b>{budget['run_rate_pct_of_budget']:.0f}%</b> of "
+            f"<b>${budget['budget_month']:.2f}/month</b> budget · forecast "
+            f"stay ${budget['forecast_stay_month_total']} = "
+            f"{budget['forecast_pct_of_budget']}% · headroom "
+            f"<b>${budget['headroom_month']:.2f}/month</b> · thresholds "
+            f"crossed {budget['thresholds_crossed_pct'] or 'none'}"
+            + (f" · next {budget['next_threshold_pct']}% at "
+               f"${budget['next_threshold_at_month']:.2f}/month"
+               if budget.get("next_threshold_pct") else "")
+            + f"</p><ul>{brecs}</ul>"
+            f"<p class=src>Staged warnings at 50/80/100%, journaled only "
+            f"on level change. <a href='/budget'>budget page</a> · "
+            f"<a href='/api/budget'>JSON</a> · "
+            f"<a href='/timeline'>timeline</a></p>")
+    else:
+        budget_html = "<p>Budget guard disabled (budget_month 0).</p>"
     actions = record.get("actions") or []
     action_items = "".join(
         f"<li>elf {html.escape(str(x.get('result')))} "
@@ -1500,6 +1769,7 @@ li{{overflow-wrap:anywhere;margin:.25rem 0}}
 <p>{badge}</p>
 <pre>{html.escape(record['brief'])}</pre>
 <h2>End-of-month forecast</h2>{forecast_html}
+<h2>Budget guard (50/80/100%)</h2>{budget_html}
 <h2>Savings policy</h2>{policy_html}
 <h2>Elf health (reliability)</h2>{health_html}
 <h2>Anomalies (cost/state, with dollars)</h2><ul>{anomaly_items}</ul>
@@ -1567,6 +1837,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+        if rate_limited(self.client_address[0], self.path):
+            body = json.dumps({"error": "rate limited: heavy read-only "
+                               "endpoints are capped per IP per minute",
+                               "limit_per_min": RATE_LIMIT_PER_MIN}).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "60")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
         # Public read-only: serve the last patrol snapshot; only patrol
         # again when it is stale, so public traffic cannot spam the
         # connector or the journal. The scheduler keeps it fresh.
@@ -1594,10 +1873,11 @@ class Handler(BaseHTTPRequestHandler):
                                     policy=record.get("policy") or load_policy(),
                                     forecast=record.get("forecast") or cost_forecast(
                                         record.get("fleet", []), idle=record.get("idle")),
-                                    quiet_held=record.get("quiet_held"))
+                                    quiet_held=record.get("quiet_held"),
+                                    budget=record.get("budget"))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "quiet_held", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds", "policy", "forecast")},
+                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "quiet_held", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds", "policy", "forecast", "budget")},
                  "costs": fleet_costs(record.get("fleet", [])),
                  "savings_report": {k: (record.get("savings_report") or {}).get(k)
                                     for k in ("generated_at", "window_days", "patrols",
@@ -1608,7 +1888,11 @@ class Handler(BaseHTTPRequestHandler):
             body, ctype = json.dumps(
                 {"health": load_health(), "gap_threshold_seconds": GAP_SECONDS,
                  "retry_attempts": RETRY_ATTEMPTS,
-                 "anomalies": anomalies(record.get("fleet", []))},
+                 "anomalies": anomalies(record.get("fleet", [])),
+                 "rate_limit": {"heavy_endpoints_per_ip_per_min":
+                                RATE_LIMIT_PER_MIN,
+                                "rejected_total": _RATE_REJECTED["count"]},
+                 "budget": record.get("budget")},
                 indent=2).encode(), "application/json"
         elif self.path.startswith("/api/forecast"):
             body, ctype = json.dumps(
@@ -1647,6 +1931,65 @@ class Handler(BaseHTTPRequestHandler):
                     f"<pre>{html.escape(json.dumps(pol, indent=2))}</pre>"
                     f"<h2>Policy change journal</h2><ul>{hist_rows or '<li>no policy recorded yet</li>'}</ul>"
                     f"<p><a href='/api/policy'>JSON</a> · <a href='/api/forecast'>forecast JSON</a> · "
+                    f"<a href='/'>dashboard</a></p></body>").encode()
+            ctype = "text/html; charset=utf-8"
+        elif self.path.startswith("/api/budget"):
+            body, ctype = json.dumps(
+                record.get("budget") or budget_guard(
+                    record.get("fleet", []), record.get("forecast"),
+                    record.get("policy"), record.get("idle")),
+                indent=2).encode(), "application/json"
+        elif self.path.startswith("/budget"):
+            b = record.get("budget") or budget_guard(
+                record.get("fleet", []), record.get("forecast"),
+                record.get("policy"), record.get("idle"))
+            body = (f"<!doctype html><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf budget guard</title><style>{PAGE_CSS}</style>"
+                    f"<body>{NAV}<h1>Budget guard — staged 50/80/100%</h1>"
+                    f"<p>Level <b>[{html.escape(str(b.get('level')))}]</b> · "
+                    f"run-rate <b>${b.get('run_rate_month')}/month</b> vs "
+                    f"budget <b>${b.get('budget_month')}/month</b> "
+                    f"({b.get('pct_of_budget')}% of budget) · headroom "
+                    f"<b>${b.get('headroom_month')}/month</b></p>"
+                    f"<pre>{html.escape(json.dumps(b, indent=2))}</pre>"
+                    f"<p><a href='/api/budget'>JSON</a> · "
+                    f"<a href='/timeline'>timeline</a> · "
+                    f"<a href='/'>dashboard</a></p></body>").encode()
+            ctype = "text/html; charset=utf-8"
+        elif self.path.startswith("/api/timeline"):
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            body, ctype = json.dumps(timeline(
+                app=(q.get("app") or [None])[0],
+                kind=(q.get("kind") or [None])[0],
+                limit=int((q.get("limit") or ["200"])[0])),
+                indent=2).encode(), "application/json"
+        elif self.path.startswith("/timeline"):
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            tl = timeline(app=(q.get("app") or [None])[0],
+                          kind=(q.get("kind") or [None])[0])
+            app_links = " · ".join(
+                f"<a href='/timeline?app={html.escape(a)}'>{html.escape(a)}</a>"
+                for a in tl["apps"])
+            kind_links = " · ".join(
+                f"<a href='/timeline?kind={k}'>{k}</a>" for k in tl["kinds"])
+            rows = "".join(
+                f"<li><b>{html.escape(str(e['at']))}</b> "
+                f"[{html.escape(e['kind'])}] {html.escape(e['text'])}</li>"
+                for e in tl["events"])
+            body = (f"<!doctype html><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf timeline</title><style>{PAGE_CSS}</style>"
+                    f"<body>{NAV}<h1>Elf timeline</h1>"
+                    f"<p>Journal + alerts + actions + daily costs, newest "
+                    f"first. {tl['total_matching']} matching event(s), "
+                    f"filter {html.escape(str(tl['filter']))}.</p>"
+                    f"<p>App: <a href='/timeline'>all</a> · {app_links}<br>"
+                    f"Kind: <a href='/timeline'>all</a> · {kind_links}</p>"
+                    f"<ul>{rows or '<li>no events match</li>'}</ul>"
+                    f"<p><a href='/api/timeline'>JSON</a> · "
                     f"<a href='/'>dashboard</a></p></body>").encode()
             ctype = "text/html; charset=utf-8"
         elif self.path.startswith("/api/whatif"):
@@ -1764,7 +2107,9 @@ class Handler(BaseHTTPRequestHandler):
 <button onclick="go('/api/forecast')">End-of-month forecast</button>
 <button onclick="go('/api/policy')">Savings policy (read-only)</button>
 <button onclick="go('/api/whatif')">What-if simulator</button>
-<button onclick="go('/api/export.json')">Export bundle (JSON)</button></p>
+<button onclick="go('/api/export.json')">Export bundle (JSON)</button>
+<button onclick="go('/api/budget')">Budget guard</button>
+<button onclick="go('/api/timeline')">Timeline</button></p>
 <p>Downloads: <a href='/api/export/journal.csv'>journal.csv</a> ·
 <a href='/api/export/alerts.csv'>alerts.csv</a> ·
 <a href='/api/export/costs.csv'>costs.csv</a> ·
@@ -1824,7 +2169,8 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
         # Sprite env and the same token in X-Elf-Token. Allowlist still
         # applies inside stop_machine; nothing can be deleted here.
         if self.path.startswith(("/api/policy", "/policy", "/api/whatif",
-                                 "/whatif", "/api/export")):
+                                 "/whatif", "/api/export", "/api/budget",
+                                 "/budget", "/api/timeline", "/timeline")):
             body = b'{"error": "read-only for the public; simulation/export changes nothing"}'
             self.send_response(405)
             self.send_header("Content-Type", "application/json")
