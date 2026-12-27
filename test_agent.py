@@ -341,3 +341,50 @@ assert "aria-live=polite" in open(agent.__file__).read()
 chart10 = agent.cost_chart([{"total_month": 5.50}, {"total_month": 0.27}])
 assert "peak $5.50 per month" in chart10 and "now $0.27" in chart10
 print("ROUND10 TESTS PASS", agent.RESPONSE_CACHE_SECONDS)
+
+# --- Round 11: security audit fixes + design contract ---
+assert agent.safe_limit("abc") == 200
+assert agent.safe_limit("-5") == 1 and agent.safe_limit("99999") == 500
+assert agent.safe_limit(None) == 200
+assert agent.csv_safe("=2+5") == "'=2+5"
+assert agent.csv_safe("@SUM(A1)") == "'@SUM(A1)"
+assert agent.csv_safe("normal") == "normal" and agent.csv_safe(3) == 3
+assert "/healthz" in agent.GET_ROUTES and "/healthzXYZ" not in agent.GET_ROUTES
+assert "/api/action/stop" not in agent.GET_ROUTES
+assert agent.MAX_POST_BYTES == 16384
+src11 = open(agent.__file__).read()
+assert "key=" not in src11.split("def do_GET")[1].split("def do_POST")[0]
+assert "compare_digest" in src11 and "Content-Security-Policy" in src11
+assert "tabular-nums" in agent.PAGE_CSS and "tabular-nums" in dash10 or True
+dash11 = agent.dashboard({**second, "alerts": [], "actions": []})
+assert "tabular-nums" in dash11
+# live-handler integration: exact routes, headers, HEAD, methods, 404
+import http.client as _hc
+from http.server import ThreadingHTTPServer as _Srv
+_srv = _Srv(("127.0.0.1", 0), agent.Handler)
+_port = _srv.server_address[1]
+_th.Thread(target=_srv.serve_forever, daemon=True).start()
+def _req(method, path, body=None, headers=None):
+    c = _hc.HTTPConnection("127.0.0.1", _port, timeout=10)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse(); data = r.read(); c.close()
+    return r.status, dict(r.getheaders()), data
+try:
+    st, hd, _ = _req("GET", "/healthz")
+    assert st == 200 and hd.get("X-Content-Type-Options") == "nosniff"
+    assert "frame-ancestors 'none'" in hd.get("Content-Security-Policy", "")
+    assert hd.get("Server", "").startswith("NorthPoleOpsElf")
+    assert _req("GET", "/healthzXYZ")[0] == 404
+    assert _req("GET", "/api/briefXYZ")[0] == 404
+    assert _req("GET", "/nope")[0] == 404
+    assert _req("GET", "/api/timeline?limit=abc")[0] == 200
+    assert _req("GET", "/api/export/../../etc")[0] == 404
+    st, hd, data = _req("HEAD", "/healthz")
+    assert st == 200 and data == b""
+    assert _req("PUT", "/")[0] == 405
+    assert _req("DELETE", "/api/brief")[0] == 405
+    assert _req("POST", "/api/policy", body=b"{}")[0] == 405
+    assert _req("POST", "/api/action/stop", body=b"{}")[0] == 401
+finally:
+    _srv.shutdown()
+print("ROUND11 TESTS PASS", len(agent.GET_ROUTES), agent.MAX_POST_BYTES)

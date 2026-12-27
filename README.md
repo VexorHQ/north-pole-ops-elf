@@ -350,3 +350,26 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
   `prefers-reduced-motion` support. Measured contrast: body text
   14.09:1, headings 10.32:1 / 8.60:1, nav 8.60:1, badge/button
   7.13:1 — all above WCAG AAA 7:1 for normal text.
+
+## Round 11 — security audit, design contract, captions (2026-12-27)
+
+- **Security audit of the public surface** (black-box probes first,
+  fixes second). Found and fixed: prefix route matching
+  (`/healthzXYZ`, `/api/briefXYZ` answered 200; unknown paths served
+  the dashboard), `?limit=abc` crashing the timeline handler,
+  `HEAD` returning 501, the default `Server: BaseHTTP/... Python/x.y`
+  banner, no security headers, token accepted via `?key=` query
+  string, unbounded POST bodies, and CSV formula injection through
+  fleet-controlled names in exports. Now: exact route table with 404
+  JSON for anything else, validated/clamped params, HEAD support,
+  405 for other methods, CSP + nosniff + frame-deny + referrer and
+  permissions policies on every response, header-only constant-time
+  token compare, 16 KiB POST cap, and `'`-prefixed dangerous CSV
+  cells. The stop action is unchanged: default off, allowlist only,
+  nothing deletable.
+- **Design contract** (`DESIGN.md`): palette, type, radii, motion and
+  voice locked, with the 10-signal AI-design audit scored 0.5/10.
+  Dollar figures now use tabular numerals so columns do not jitter.
+- **Captions:** `demo-real.srt` scene captions for the demo video
+  (burned-in captions were already there; the sidecar is labelled as
+  scene captions over TTS narration, not a transcript).

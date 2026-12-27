@@ -25,6 +25,7 @@ import calendar
 import csv
 import gzip
 import hashlib
+import hmac
 import io
 import html
 import json
@@ -1213,9 +1214,25 @@ def export_bundle(record: dict) -> dict:
             "whatif": whatif(record.get("fleet", []))}
 
 
+def csv_safe(value):
+    """Round 11: neutralise spreadsheet formula injection in exports.
+    Journal/alert text is partly fleet-controlled (app/machine names),
+    so a cell starting with = + - @ must never execute as a formula
+    when a judge opens the CSV."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@",
+                                                 "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def export_csv(kind: str, record: dict) -> bytes:
     buf = io.StringIO()
-    w = csv.writer(buf)
+    raw = csv.writer(buf)
+
+    class _SafeWriter:
+        def writerow(self, row):
+            raw.writerow([csv_safe(v) for v in row])
+    w = _SafeWriter()
     if kind == "journal":
         w.writerow(["at", "source", "gap_seconds", "change"])
         for r in journal_records(500):
@@ -1636,7 +1653,8 @@ NAV = ("<a class=skip href='#main'>Skip to content</a>"
        "<a href='/whatif'>What-if</a><a href='/budget'>Budget</a>"
        "<a href='/timeline'>Timeline</a><a href='/history'>History</a>"
        "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
-PAGE_CSS = ("*{box-sizing:border-box}body{font-family:Georgia,serif;"
+PAGE_CSS = ("*{box-sizing:border-box;font-variant-numeric:tabular-nums}"
+            "body{font-family:Georgia,serif;"
             "background:#fff8e7;color:#33241a;padding:1rem;max-width:860px;"
             "margin:auto;line-height:1.45}h1{color:#7a1020;font-size:clamp(1.4rem,6vw,2.2rem)}"
             "h2{color:#14532d;border-bottom:4px dotted #b91c1c;padding-bottom:.2rem}"
@@ -1785,7 +1803,7 @@ def dashboard(record: dict) -> str:
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>North Pole Ops Elf</title><style>
-*{{box-sizing:border-box}}
+*{{box-sizing:border-box;font-variant-numeric:tabular-nums}}
 body{{font-family:Georgia,serif;color:#fff8e7;margin:0;padding:1rem;background:{knit}}}
 .card{{background:#fff8e7;color:#33241a;border:8px solid #14532d;outline:5px dashed #b91c1c;
 outline-offset:-16px;border-radius:22px;padding:1.4rem;max-width:900px;margin:auto;
@@ -1867,13 +1885,77 @@ def alerts_feed() -> bytes:
 ELF_TOKEN = os.environ.get("ELF_TOKEN", "")
 
 
+# Round 11 security audit: exact routes only (prefix matching let
+# /healthzXYZ and /api/briefXYZ through and served the dashboard for
+# unknown paths), security headers on every response, constant-time
+# token compare, no token-in-query-string, capped POST bodies, and
+# validated numeric params (limit=abc used to crash the handler).
+SECURITY_HEADERS = (
+    ("Content-Security-Policy",
+     "default-src 'self'; script-src 'unsafe-inline'; "
+     "style-src 'unsafe-inline'; img-src 'self' data:; "
+     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+     "form-action 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+)
+GET_ROUTES = {
+    "/", "/healthz", "/policy", "/budget", "/timeline", "/whatif",
+    "/report", "/try", "/history",
+    "/api/brief", "/api/health", "/api/forecast", "/api/policy",
+    "/api/budget", "/api/timeline", "/api/whatif", "/api/export.json",
+    "/api/history", "/api/alerts.xml", "/api/report", "/api/costs",
+    "/api/export/journal.csv", "/api/export/alerts.csv",
+    "/api/export/costs.csv",
+}
+READ_ONLY_POST_ROUTES = {
+    "/api/policy", "/policy", "/api/whatif", "/whatif", "/api/export",
+    "/api/budget", "/budget", "/api/timeline", "/timeline",
+}
+MAX_POST_BYTES = 16384
+
+
+def safe_limit(raw, default=200, lo=1, hi=500) -> int:
+    try:
+        return max(lo, min(int(raw), hi))
+    except (TypeError, ValueError):
+        return default
+
+
 class Handler(BaseHTTPRequestHandler):
+    server_version = "NorthPoleOpsElf"
+    sys_version = ""
+
+    def route(self) -> str:
+        return urllib.parse.urlparse(self.path).path
+
+    def send_security_headers(self):
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
+
+    def send_error_json(self, status: int, message: str, extra=()):
+        body = json.dumps({"error": message}).encode()
+        self.send_response(status)
+        self.send_security_headers()
+        for name, value in extra:
+            self.send_header(name, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if getattr(self, "_head_only", False):
+            return
+        self.wfile.write(body)
+
     def send_body(self, body: bytes, ctype: str, cache_age=None):
         """Round 10: ETag/304 + gzip + honest cache headers."""
         etag = etag_for(body)
-        cacheable = not self.path.startswith("/healthz")
+        cacheable = self.route() != "/healthz"
         if cacheable and self.headers.get("If-None-Match") == etag:
             self.send_response(304)
+            self.send_security_headers()
             self.send_header("ETag", etag)
             self.send_header("Cache-Control",
                              f"public, max-age={RESPONSE_CACHE_SECONDS}, "
@@ -1885,6 +1967,7 @@ class Handler(BaseHTTPRequestHandler):
             body = gzip.compress(body, compresslevel=6)
             encoding = "gzip"
         self.send_response(200)
+        self.send_security_headers()
         self.send_header("Content-Type", ctype)
         if cacheable:
             self.send_header("ETag", etag)
@@ -1901,33 +1984,43 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if getattr(self, "_head_only", False):
+            return
         self.wfile.write(body)
+
+    def do_HEAD(self):
+        self._head_only = True
+        self.do_GET()
+
+    def _method_not_allowed(self):
+        self.send_error_json(405, "method not allowed",
+                             extra=(("Allow", "GET, HEAD, POST"),))
+
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    do_OPTIONS = _method_not_allowed
 
     def do_GET(self):
         # Sprite http exposure is authenticated; ELF_TOKEN adds a second
         # lock when the dashboard is ever exposed more widely.
-        if ELF_TOKEN and not self.path.startswith("/healthz"):
+        if self.route() not in GET_ROUTES:
+            self.send_error_json(404, "no such elf route")
+            return
+        # Token only via header (query strings leak into logs/history),
+        # compared in constant time.
+        if ELF_TOKEN and self.route() != "/healthz":
             given = self.headers.get("X-Elf-Token", "")
-            if "key=" in self.path:
-                given = self.path.split("key=", 1)[1].split("&")[0]
-            if given != ELF_TOKEN:
-                body = b'{"error": "elf token required"}'
-                self.send_response(401)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+            if not hmac.compare_digest(given, ELF_TOKEN):
+                self.send_error_json(401, "elf token required")
                 return
-        if rate_limited(self.client_address[0], self.path):
-            body = json.dumps({"error": "rate limited: heavy read-only "
-                               "endpoints are capped per IP per minute",
-                               "limit_per_min": RATE_LIMIT_PER_MIN}).encode()
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", "60")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers(); self.wfile.write(body); return
-        if not self.path.startswith("/healthz"):
+        if rate_limited(self.client_address[0], self.route()):
+            self.send_error_json(
+                429, "rate limited: heavy read-only endpoints are "
+                f"capped at {RATE_LIMIT_PER_MIN} per IP per minute",
+                extra=(("Retry-After", "60"),))
+            return
+        if self.route() != "/healthz":
             hit = cache_get(self.path)
             if hit:
                 body, ctype, age = hit
@@ -1962,7 +2055,7 @@ class Handler(BaseHTTPRequestHandler):
                                         record.get("fleet", []), idle=record.get("idle")),
                                     quiet_held=record.get("quiet_held"),
                                     budget=record.get("budget"))
-        if self.path.startswith("/api/brief"):
+        if self.route() == "/api/brief":
             body, ctype = json.dumps(
                 {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "quiet_held", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds", "policy", "forecast", "budget")},
                  "costs": fleet_costs(record.get("fleet", [])),
@@ -1971,7 +2064,7 @@ class Handler(BaseHTTPRequestHandler):
                                               "run_rate_peak_month", "run_rate_now_month",
                                               "realized_saving_month")}},
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/api/health"):
+        elif self.route() == "/api/health":
             body, ctype = json.dumps(
                 {"health": load_health(), "gap_threshold_seconds": GAP_SECONDS,
                  "retry_attempts": RETRY_ATTEMPTS,
@@ -1981,12 +2074,12 @@ class Handler(BaseHTTPRequestHandler):
                                 "rejected_total": _RATE_REJECTED["count"]},
                  "budget": record.get("budget")},
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/api/forecast"):
+        elif self.route() == "/api/forecast":
             body, ctype = json.dumps(
                 record.get("forecast") or cost_forecast(
                     record.get("fleet", []), idle=record.get("idle")),
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/api/policy"):
+        elif self.route() == "/api/policy":
             hist = []
             try:
                 hist = [json.loads(x) for x in
@@ -1997,7 +2090,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"policy": load_policy(), "read_only": True,
                  "quiet_now": in_quiet_hours(load_policy()),
                  "history": hist}, indent=2).encode(), "application/json"
-        elif self.path.startswith("/policy"):
+        elif self.route() == "/policy":
             pol = load_policy()
             hist_rows = "".join(
                 f"<li><b>{html.escape(str(h.get('at')))}</b> [{html.escape(str(h.get('fingerprint')))}] "
@@ -2020,13 +2113,13 @@ class Handler(BaseHTTPRequestHandler):
                     f"<p><a href='/api/policy'>JSON</a> · <a href='/api/forecast'>forecast JSON</a> · "
                     f"<a href='/'>dashboard</a></p></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/api/budget"):
+        elif self.route() == "/api/budget":
             body, ctype = json.dumps(
                 record.get("budget") or budget_guard(
                     record.get("fleet", []), record.get("forecast"),
                     record.get("policy"), record.get("idle")),
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/budget"):
+        elif self.route() == "/budget":
             b = record.get("budget") or budget_guard(
                 record.get("fleet", []), record.get("forecast"),
                 record.get("policy"), record.get("idle"))
@@ -2044,15 +2137,15 @@ class Handler(BaseHTTPRequestHandler):
                     f"<a href='/timeline'>timeline</a> · "
                     f"<a href='/'>dashboard</a></p></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/api/timeline"):
+        elif self.route() == "/api/timeline":
             q = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
             body, ctype = json.dumps(timeline(
                 app=(q.get("app") or [None])[0],
                 kind=(q.get("kind") or [None])[0],
-                limit=int((q.get("limit") or ["200"])[0])),
+                limit=safe_limit((q.get("limit") or ["200"])[0])),
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/timeline"):
+        elif self.route() == "/timeline":
             q = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
             tl = timeline(app=(q.get("app") or [None])[0],
@@ -2079,7 +2172,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"<p><a href='/api/timeline'>JSON</a> · "
                     f"<a href='/'>dashboard</a></p></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/api/whatif"):
+        elif self.route() == "/api/whatif":
             q = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
             body, ctype = json.dumps(whatif(
@@ -2088,7 +2181,7 @@ class Handler(BaseHTTPRequestHandler):
                 machine_id=(q.get("id") or [None])[0],
                 action=(q.get("action") or [None])[0]),
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/whatif"):
+        elif self.route() == "/whatif":
             w = whatif(record.get("fleet", []))
             rows = "".join(
                 f"<li><b>{html.escape(s['action'])}</b> "
@@ -2116,19 +2209,16 @@ class Handler(BaseHTTPRequestHandler):
                               for x in w["assumptions"])
                     + "</ul></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/api/export/"):
-            kind = self.path.split("/api/export/", 1)[1].split("?")[0]
-            if kind.endswith(".csv") and kind[:-4] in (
-                    "journal", "alerts", "costs"):
-                body, ctype = export_csv(kind[:-4], record), \
-                    "text/csv; charset=utf-8"
-            else:
-                body, ctype = b'{"error": "journal.csv|alerts.csv|costs.csv"}', \
-                    "application/json"
-        elif self.path.startswith("/api/export.json"):
+        elif self.route() in ("/api/export/journal.csv",
+                              "/api/export/alerts.csv",
+                              "/api/export/costs.csv"):
+            kind = self.route().rsplit("/", 1)[1][:-4]
+            body, ctype = export_csv(kind, record), \
+                "text/csv; charset=utf-8"
+        elif self.route() == "/api/export.json":
             body, ctype = json.dumps(export_bundle(record),
                                      indent=2).encode(), "application/json"
-        elif self.path.startswith("/api/history"):
+        elif self.route() == "/api/history":
             try:
                 tail = JOURNAL.read_text().strip().splitlines()[-20:]
                 hist = [json.loads(x) for x in tail]
@@ -2137,12 +2227,12 @@ class Handler(BaseHTTPRequestHandler):
             body, ctype = json.dumps(
                 [{k: h.get(k) for k in ("at", "source", "changes")} for h in hist],
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/api/alerts.xml"):
+        elif self.route() == "/api/alerts.xml":
             body, ctype = alerts_feed(), "application/atom+xml; charset=utf-8"
-        elif self.path.startswith("/api/report"):
+        elif self.route() == "/api/report":
             body, ctype = json.dumps(savings_report(), indent=2).encode(), \
                 "application/json"
-        elif self.path.startswith("/report"):
+        elif self.route() == "/report":
             r = savings_report()
             act = "".join(
                 f"<li>{html.escape(str(x.get('at')))} elf {html.escape(str(x.get('result')))} "
@@ -2178,7 +2268,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"<p><a href='/'>dashboard</a> · <a href='/api/report'>JSON</a> · "
                     f"<a href='/api/alerts.xml'>alerts feed</a></p></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/try"):
+        elif self.route() == "/try":
             body = ("""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'>
 <title>Try the elf</title><style>__CSS__</style></head>
@@ -2207,11 +2297,11 @@ async function go(u){const o=document.getElementById('out');o.textContent='Askin
 try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e){o.textContent='Elf unreachable: '+e;}}
 </script><p><a href='/'>dashboard</a> · <a href='/report'>savings report</a></p></main></body>""".replace("__CSS__", PAGE_CSS).replace("__NAV__", NAV)).encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/api/costs"):
+        elif self.route() == "/api/costs":
             body, ctype = json.dumps(
                 {"source": PRICE_SOURCE, "daily": cost_history()},
                 indent=2).encode(), "application/json"
-        elif self.path.startswith("/history"):
+        elif self.route() == "/history":
             hist_rows = "".join(
                 f"<li><b>{html.escape(d['day'])}</b> run-rate "
                 f"${d['total_month']:.2f}/month · {d['apps']} app(s), "
@@ -2241,11 +2331,11 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
                     f"<h2>Alerts</h2><ul>{alert_rows or '<li>no alerts</li>'}</ul>"
                     f"</main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path.startswith("/healthz"):
+        elif self.route() == "/healthz":
             body, ctype = b'{"ok": true}', "application/json"
         else:
             body, ctype = dashboard(record).encode(), "text/html; charset=utf-8"
-        if not self.path.startswith("/healthz"):
+        if not self.route() == "/healthz":
             cache_put(self.path, body, ctype)
         self.send_body(body, ctype)
 
@@ -2253,24 +2343,24 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
         # Authorized action path, default OFF: needs ELF_TOKEN set in the
         # Sprite env and the same token in X-Elf-Token. Allowlist still
         # applies inside stop_machine; nothing can be deleted here.
-        if self.path.startswith(("/api/policy", "/policy", "/api/whatif",
-                                 "/whatif", "/api/export", "/api/budget",
-                                 "/budget", "/api/timeline", "/timeline")):
-            body = b'{"error": "read-only for the public; simulation/export changes nothing"}'
-            self.send_response(405)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers(); self.wfile.write(body); return
-        if not self.path.startswith("/api/action/stop"):
-            self.send_response(404); self.end_headers(); return
-        if not ELF_TOKEN or self.headers.get("X-Elf-Token", "") != ELF_TOKEN:
-            body = b'{"error": "action disabled or elf token required"}'
-            self.send_response(401)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers(); self.wfile.write(body); return
+        if self.route() in READ_ONLY_POST_ROUTES:
+            self.send_error_json(
+                405, "read-only for the public; simulation/export "
+                "changes nothing", extra=(("Allow", "GET, HEAD"),))
+            return
+        if self.route() != "/api/action/stop":
+            self.send_error_json(404, "no such elf route")
+            return
+        if not ELF_TOKEN or not hmac.compare_digest(
+                self.headers.get("X-Elf-Token", ""), ELF_TOKEN):
+            self.send_error_json(
+                401, "action disabled or elf token required")
+            return
         try:
             n = int(self.headers.get("Content-Length", "0"))
+            if n < 0 or n > MAX_POST_BYTES:
+                self.send_error_json(413, "request body too large")
+                return
             req = json.loads(self.rfile.read(n) or b"{}")
             result = stop_machine(discover_gateway(),
                                   str(req.get("app", "")), str(req.get("id", "")))
@@ -2280,7 +2370,9 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
         except Exception as exc:
             body = json.dumps({"error": exc.__class__.__name__}).encode()
             self.send_response(400)
+        self.send_security_headers()
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
 

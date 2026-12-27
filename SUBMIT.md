@@ -32,7 +32,7 @@ North Pole Ops Elf
 
 **What does your agent do? A sentence or two is perfect. \***
 ```
-North Pole Ops Elf lives on a Fly.io Sprite and patrols my Fly fleet through a Sprites connector (the Machines API token never enters the Sprite), journaling every state change, pricing every machine, flagging anomalies and idle machines with dollar figures, and publishing a weekly savings report in a gloriously tacky sweater dashboard. A scheduled operator outside the Sprite stops allowlisted idle machines: $5.50/month down to $0.27.
+North Pole Ops Elf lives on a Fly.io Sprite and patrols my Fly fleet through a Sprites connector, so the Machines API token never enters the Sprite. It journals every state change, prices each machine in dollars, flags anomalies and idle machines, and publishes a weekly savings report from a deliberately ugly sweater dashboard. A scheduled operator outside the Sprite stops allowlisted idle machines. My fleet's run-rate went from $5.50/month to $0.27.
 ```
 
 **Which Sprites connector (or connectors) did you use? \***
@@ -76,5 +76,5 @@ Built during Hack-mas (26 Dec 2026 - 1 Jan 2027) with AI tools, as the rules all
 ## X post (Junes posts, attach demo-real.mp4)
 
 ```
-My Hack-mas agent is alive 🎄 North Pole Ops Elf lives on a @flydotio Sprite, patrols 2 apps across 3 regions through a Sprites connector (token never enters the Sprite), guards a monthly budget with 50/80/100% staged warnings, merges everything into a filterable judge timeline, and now ships a ready-to-send submission package. $5.50/month down to $0.27. Try it: https://elf--hackmas--default--vexordev.sprites.app #Hackmas
+My Hack-mas agent is alive 🎄 North Pole Ops Elf lives on a @flydotio Sprite and patrols 2 apps across 3 regions through a Sprites connector — the token never enters the Sprite. It prices every machine, warns at 50/80/100% of budget, and stopped my idle machines: $5.50/month down to $0.27. Try it: https://elf--hackmas--default--vexordev.sprites.app #Hackmas
 ```
