@@ -21,6 +21,8 @@ Connector discovery, in order:
 """
 from __future__ import annotations
 
+import calendar
+import hashlib
 import html
 import json
 import os
@@ -66,6 +68,12 @@ REPORT_SECONDS = int(os.environ.get("ELF_REPORT_SECONDS", str(7 * 24 * 3600)))
 # sleeps when idle, so patrols can gap; the connector can fail. Both are
 # journaled honestly instead of silently serving stale data as fresh.
 HEALTH = STATE_DIR / "health.json"
+# Round 7 (forecast + policy + judge docs): a read-only savings policy
+# file the elf and the outside operator both obey, and an end-of-month
+# cost forecast with honest assumptions from the real journal.
+POLICY_FILE = Path(os.environ.get(
+    "ELF_POLICY_FILE", Path(__file__).parent / "policy.json"))
+POLICY_HISTORY = STATE_DIR / "policy-history.jsonl"
 GAP_SECONDS = int(os.environ.get("ELF_GAP_SECONDS", str(int(POLL_SECONDS * 1.5))))
 RETRY_ATTEMPTS = int(os.environ.get("ELF_RETRY_ATTEMPTS", "3"))
 
@@ -381,6 +389,201 @@ def anomalies(fleet: list[dict], records: list[dict] | None = None) -> list[dict
     return sorted(out, key=lambda x: rank.get(x["severity"], 3))
 
 
+def default_policy() -> dict:
+    return {"version": 1, "idle_seconds": IDLE_SECONDS,
+            "allow_apps": sorted(ALLOW_APPS),
+            "min_saving_month": 0.10, "quiet_hours_utc": None,
+            "action_mode": ACTION_MODE}
+
+
+def load_policy() -> dict:
+    """Savings policy from policy.json, validated and clamped.
+
+    Safety invariants no policy file can break: the effective allowlist
+    is the INTERSECTION of the policy list and the owner's env allowlist
+    (a policy can only narrow who may be stopped, never widen it), idle
+    threshold is clamped to [60s, 24h], and the public endpoint is
+    read-only. A broken/absent file falls back to safe defaults and
+    says so in "source".
+    """
+    pol = default_policy()
+    source = "defaults (no policy file)"
+    try:
+        raw = json.loads(POLICY_FILE.read_text())
+        if isinstance(raw, dict):
+            source = f"policy file {POLICY_FILE.name}"
+            pol["idle_seconds"] = min(86400, max(60, int(
+                raw.get("idle_seconds", pol["idle_seconds"]))))
+            pol["min_saving_month"] = max(0.0, float(
+                raw.get("min_saving_month", pol["min_saving_month"])))
+            if isinstance(raw.get("allow_apps"), list):
+                pol["allow_apps"] = sorted(
+                    {str(a) for a in raw["allow_apps"]} & ALLOW_APPS)
+            q = raw.get("quiet_hours_utc")
+            if isinstance(q, dict) and q.get("start") is not None \
+                    and q.get("end") is not None:
+                pol["quiet_hours_utc"] = {
+                    "start": int(q["start"]) % 24, "end": int(q["end"]) % 24}
+            if raw.get("action_mode") in ("dry-run", "armed"):
+                # Policy may only de-escalate: armed requires env armed too.
+                pol["action_mode"] = ("armed" if raw["action_mode"] == "armed"
+                                      and ACTION_MODE == "armed" else "dry-run")
+            pol["version"] = raw.get("version", 1)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        source = f"defaults (policy file unreadable: {exc.__class__.__name__})"
+    pol["source"] = source
+    pol["env_allow_apps"] = sorted(ALLOW_APPS)
+    pol["fingerprint"] = hashlib.sha256(json.dumps(
+        {k: pol[k] for k in ("version", "idle_seconds", "allow_apps",
+                             "min_saving_month", "quiet_hours_utc",
+                             "action_mode")}, sort_keys=True).encode()).hexdigest()[:12]
+    return pol
+
+
+def in_quiet_hours(policy: dict, now: datetime | None = None) -> bool:
+    q = (policy or {}).get("quiet_hours_utc")
+    if not q:
+        return False
+    hour = (now or datetime.now(timezone.utc)).hour
+    start, end = q["start"], q["end"]
+    return start <= hour < end if start <= end else hour >= start or hour < end
+
+
+def journal_policy_change(policy: dict) -> str | None:
+    """Append to policy-history when the fingerprint changes; return a
+    journal change line so the patrol record + alert show it."""
+    last = None
+    try:
+        last = json.loads(POLICY_HISTORY.read_text().strip().splitlines()[-1])
+    except Exception:
+        pass
+    if last and last.get("fingerprint") == policy["fingerprint"]:
+        return None
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    entry = {"at": now_iso(), **{k: policy[k] for k in (
+        "fingerprint", "version", "idle_seconds", "allow_apps",
+        "min_saving_month", "quiet_hours_utc", "action_mode", "source")}}
+    with POLICY_HISTORY.open("a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+    if last is None:
+        return (f"policy loaded ({policy['source']}): idle>={policy['idle_seconds']}s, "
+                f"allowlist {policy['allow_apps']}, min saving "
+                f"${policy['min_saving_month']:.2f}/month, quiet hours "
+                f"{policy['quiet_hours_utc']}, mode {policy['action_mode']}")
+    return (f"policy changed {last.get('fingerprint')} -> {policy['fingerprint']}: "
+            f"idle>={policy['idle_seconds']}s, allowlist {policy['allow_apps']}, "
+            f"min saving ${policy['min_saving_month']:.2f}/month, quiet hours "
+            f"{policy['quiet_hours_utc']}, mode {policy['action_mode']}")
+
+
+def cost_forecast(fleet: list[dict], records: list[dict] | None = None,
+                  now: datetime | None = None,
+                  idle: list[dict] | None = None) -> dict:
+    """End-of-month cost forecast from the real journal, assumptions out loud.
+
+    Accrued = step-integration of observed run-rates over the journal
+    window only (the part of the month before the first patrol is
+    unknown and excluded, never invented). Remaining days are priced at
+    each scenario's run-rate over Fly's 30-day month. Scenarios: stay
+    (current rate), idle-stop (allowlisted idle machines stopped),
+    rightsize (started machines over 256MB shrunk to 256MB), and trend
+    (least-squares slope of journal run-rates, end rate clamped >= 0).
+    """
+    now = now or datetime.now(timezone.utc)
+    records = records if records is not None else journal_records(500)
+    points = []
+    for r in records:
+        t = parse_iso(r.get("at", ""))
+        if t and r.get("fleet") is not None:
+            points.append((t, fleet_costs(r["fleet"])["total_month"]))
+    current = fleet_costs(fleet)["total_month"]
+    if not points or points[-1][1] != current:
+        points.append((now, current))
+    points.sort()
+    accrued = 0.0
+    for (t0, rate), (t1, _) in zip(points, points[1:]):
+        accrued += rate * max(0.0, (t1 - t0).total_seconds()) / 86400 / 30
+    span_hours = (points[-1][0] - points[0][0]).total_seconds() / 3600
+    days_in_month = calendar.monthrange(now.year, now.month)[1]
+    remaining_days = max(0.0, days_in_month - now.day
+                         + (24 - now.hour) / 24)
+    idle_save = round(sum(x.get("saves_month") or 0 for x in (idle or [])), 2)
+    if idle is None:  # potential: every started allowlisted machine
+        idle_save = round(sum(
+            max(0.0, machine_cost(m)["started_month"]
+                - (machine_cost(m)["stopped_month"] or 0))
+            for a in fleet if a["name"] in load_policy()["allow_apps"]
+            for m in a["machines"] if m["state"] == "started"), 2)
+    rightsize_save = 0.0
+    for a in fleet:
+        for m in a["machines"]:
+            mem = int((m.get("guest") or {}).get("memory_mb", 256))
+            if m["state"] == "started" and mem > 256:
+                smaller = dict(m, guest={**(m.get("guest") or {}),
+                                         "memory_mb": 256})
+                rightsize_save += max(0.0, machine_cost(m)["started_month"]
+                                      - machine_cost(smaller)["started_month"])
+    rightsize_save = round(rightsize_save, 2)
+    slope = 0.0
+    if len(points) >= 2 and span_hours > 0:
+        xs = [(t - points[0][0]).total_seconds() / 86400 for t, _ in points]
+        ys = [r for _, r in points]
+        mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+        denom = sum((x - mx) ** 2 for x in xs)
+        slope = (sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
+                 if denom else 0.0)
+    peak_rate = max((r for _, r in points), default=current)
+    trend_end_rate = min(peak_rate, max(0.0, current + slope * remaining_days))
+    trend_rate = (current + trend_end_rate) / 2 if span_hours >= 24 else current
+
+    def scenario(rate):
+        return {"run_rate_month": round(rate, 2),
+                "projected_month_total": round(
+                    accrued + rate * remaining_days / 30, 2)}
+    confidence = ("medium" if len(points) >= 10 and span_hours >= 24 else
+                  "low (journal window under a day)" if span_hours < 24
+                  else "low")
+    return {
+        "generated_at": now_iso(), "month": now.strftime("%Y-%m"),
+        "days_in_month": days_in_month,
+        "remaining_days": round(remaining_days, 2),
+        "journal_patrols": len(points),
+        "journal_span_hours": round(span_hours, 2),
+        "accrued_observed_month": round(accrued, 4),
+        "current_run_rate_month": current,
+        "trend_slope_month_per_day": round(slope, 4),
+        "trend_end_run_rate_month": round(trend_end_rate, 2),
+        "confidence": confidence,
+        "scenarios": {
+            "stay": scenario(current),
+            "idle_stop": {**scenario(max(0.0, current - idle_save)),
+                          "saves_month": idle_save},
+            "rightsize": {**scenario(max(0.0, current - rightsize_save)),
+                          "saves_month": rightsize_save},
+            "trend": {**scenario(trend_rate),
+                      "note": ("least-squares slope, end rate clamped to "
+                               "observed peak" if span_hours >= 24 else
+                               "journal under a day: trend held at current "
+                               "rate instead of extrapolating start/stop "
+                               "examples")},
+        },
+        "assumptions": [
+            "accrued covers only the observed journal window; cost before "
+            "the first patrol this month is unknown and excluded",
+            "remaining days priced at each scenario run-rate over a "
+            "30-day month (Fly list prices, excludes egress/snapshots)",
+            "idle-stop saves only allowlisted idle machines; rightsize "
+            "shrinks started machines over 256MB to 256MB",
+            "trend is a least-squares slope of journal run-rates; with a "
+            "short journal it mostly reflects start/stop examples",
+        ],
+        "source": PRICE_SOURCE + "; journal on Sprite disk",
+    }
+
+
+
 def load_snapshot() -> dict:
     try:
         return json.loads(SNAPSHOT.read_text())
@@ -525,11 +728,15 @@ def probe_traffic(fleet: list[dict], previous: dict) -> dict:
 
 
 def idle_candidates(fleet: list[dict], now: datetime | None = None,
-                    traffic: dict | None = None) -> list[dict]:
+                    traffic: dict | None = None,
+                    policy: dict | None = None) -> list[dict]:
     now = now or datetime.now(timezone.utc)
+    policy = policy or load_policy()
+    if in_quiet_hours(policy, now):
+        return []  # quiet hours: elf watches, never requests a stop
     out = []
     for a in fleet:
-        if a["name"] not in ALLOW_APPS:
+        if a["name"] not in policy["allow_apps"]:
             continue
         for m in a["machines"]:
             if m["state"] != "started":
@@ -547,11 +754,13 @@ def idle_candidates(fleet: list[dict], now: datetime | None = None,
                 continue
             if tr.get("fingerprint_changed"):
                 continue  # estimated serving activity: not idle
-            if idle_s >= IDLE_SECONDS:
+            if idle_s >= policy["idle_seconds"]:
                 c = machine_cost(m)
                 save = None
                 if c["stopped_month"] is not None:
                     save = round(c["started_month"] - c["stopped_month"], 2)
+                if save is not None and save < policy["min_saving_month"]:
+                    continue  # below the policy's minimum worthwhile saving
                 out.append({"app": a["name"], "id": m["id"],
                             "idle_seconds": int(idle_s),
                             "started_month": c["started_month"],
@@ -610,7 +819,7 @@ def recent_alerts(n: int = 10) -> list[dict]:
 
 def stop_machine(gateway: str | None, app: str, mid: str) -> dict:
     """The only write the elf can ever make: stop an allowlisted machine."""
-    if app not in ALLOW_APPS:
+    if app not in load_policy()["allow_apps"]:
         return {"result": "refused-not-allowlisted", "app": app, "id": mid}
     if not gateway:
         return {"result": "no-connector", "app": app, "id": mid}
@@ -631,7 +840,9 @@ def brief(fleet: list[dict], changes: list[str], source: str,
           actions: list[dict] | None = None,
           alerts: list[dict] | None = None,
           health: dict | None = None,
-          anomaly_list: list[dict] | None = None) -> str:
+          anomaly_list: list[dict] | None = None,
+          policy: dict | None = None,
+          forecast: dict | None = None) -> str:
     lines = [f"North Pole Ops Elf brief — {now_iso()} (source: {source})"]
     total = sum(len(a["machines"]) for a in fleet)
     running = sum(1 for a in fleet for m in a["machines"] if m["state"] == "started")
@@ -679,11 +890,35 @@ def brief(fleet: list[dict], changes: list[str], source: str,
         lines.append(
             f"Idle: {x['app']}/{x['id']} started, external traffic delta "
             f"{x.get('external_delta')} (traffic known: {x.get('traffic_known')}), "
-            f"no state change for {x['idle_seconds']}s (threshold {IDLE_SECONDS}s); "
+            f"no state change for {x['idle_seconds']}s (threshold "
+            f"{(policy or load_policy())['idle_seconds']}s); "
             f"stopping saves ${x['saves_month']}/month.")
     for x in actions or []:
         lines.append(f"Action: elf {x['result']} {x['app']}/{x['id']} "
-                     f"(mode {ACTION_MODE}, allowlist {sorted(ALLOW_APPS)}).")
+                     f"(mode {(policy or load_policy())['action_mode']}, "
+                     f"allowlist {(policy or load_policy())['allow_apps']}).")
+    if policy:
+        lines.append(
+            f"Policy [{policy['fingerprint']}] ({policy['source']}): "
+            f"idle>={policy['idle_seconds']}s, allowlist {policy['allow_apps']}, "
+            f"min saving ${policy['min_saving_month']:.2f}/month, quiet hours "
+            f"{policy['quiet_hours_utc']}, mode {policy['action_mode']}.")
+    if forecast:
+        sc = forecast["scenarios"]
+        lines.append(
+            f"Forecast {forecast['month']} (confidence {forecast['confidence']}, "
+            f"{forecast['journal_patrols']} patrols over "
+            f"{forecast['journal_span_hours']}h): accrued observed "
+            f"${forecast['accrued_observed_month']:.4f}, remaining "
+            f"{forecast['remaining_days']}d; month total stay "
+            f"${sc['stay']['projected_month_total']:.2f}, idle-stop "
+            f"${sc['idle_stop']['projected_month_total']:.2f} (saves "
+            f"${sc['idle_stop']['saves_month']:.2f}/month), rightsize "
+            f"${sc['rightsize']['projected_month_total']:.2f} (saves "
+            f"${sc['rightsize']['saves_month']:.2f}/month), trend "
+            f"${sc['trend']['projected_month_total']:.2f} (slope "
+            f"${forecast['trend_slope_month_per_day']:.2f}/month/day). "
+            f"Pre-journal month cost excluded, see /api/forecast.")
     if alerts:
         lines.append("Alert: " + alerts[0]["text"])
     for x in (anomaly_list or [])[:5]:
@@ -837,8 +1072,11 @@ def patrol(force_demo: bool = False) -> dict:
                  "idle": [], "actions": [],
                  "savings_report": previous.get("savings_report") or savings_report()}
         shown["anomalies"] = anomalies(fleet)
+        shown["policy"] = load_policy()
+        shown["forecast"] = cost_forecast(fleet, idle=[])
         shown["brief"] = brief(fleet, changes, source, shown["traffic"], [], [],
-                               recent_alerts(), health, shown["anomalies"])
+                               recent_alerts(), health, shown["anomalies"],
+                               policy=shown["policy"], forecast=shown["forecast"])
         shown["costs"] = fleet_costs(fleet)
         return shown
 
@@ -850,11 +1088,15 @@ def patrol(force_demo: bool = False) -> dict:
     if gap:
         changes = [f"patrol gap {gap}s (Sprite asleep or service down); "
                    f"catch-up patrol — changes during the gap are journaled now"] + changes
+    policy = load_policy()
+    policy_change = journal_policy_change(policy)
+    if policy_change:
+        changes = changes + [policy_change]
     traffic = probe_traffic(fleet, previous) if gateway else {}
-    idle = idle_candidates(fleet, traffic=traffic) if gateway else []
+    idle = idle_candidates(fleet, traffic=traffic, policy=policy) if gateway else []
     actions = []
     for x in idle:
-        if ACTION_MODE == "armed":
+        if policy["action_mode"] == "armed":
             actions.append({**x, **stop_machine(gateway, x["app"], x["id"])})
         else:
             actions.append({**x, "result": "would-stop (dry-run)"})
@@ -865,12 +1107,17 @@ def patrol(force_demo: bool = False) -> dict:
               "savings_report": report or savings_report(),
               "changes": changes, "idle": idle, "actions": actions, "traffic": traffic,
               "alerts": recent_alerts(), "health": health,
-              "gap_seconds": gap, "anomalies": anomaly_list}
+              "gap_seconds": gap, "anomalies": anomaly_list,
+              "policy": policy,
+              "forecast": cost_forecast(
+                  fleet, journal_records(500) + [{"at": now_iso(), "fleet": fleet}],
+                  idle=idle)}
     with JOURNAL.open("a") as fh:
         fh.write(json.dumps(record) + "\n")
     SNAPSHOT.write_text(json.dumps(record, indent=2))
     record["brief"] = brief(fleet, changes, source, traffic, idle, actions,
-                            recent_alerts(), health, anomaly_list)
+                            recent_alerts(), health, anomaly_list,
+                            policy=policy, forecast=record["forecast"])
     record["costs"] = fleet_costs(fleet)
     return record
 
@@ -919,7 +1166,8 @@ def cost_chart(points: list[dict]) -> str:
 
 NAV = ("<nav class=nav aria-label='Elf pages'>"
        "<a href='/'>Dashboard</a><a href='/try'>Try the elf</a>"
-       "<a href='/report'>Savings report</a><a href='/history'>History</a>"
+       "<a href='/report'>Savings report</a><a href='/policy'>Policy</a>"
+       "<a href='/history'>History</a>"
        "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
 PAGE_CSS = ("*{box-sizing:border-box}body{font-family:Georgia,serif;"
             "background:#fff8e7;color:#33241a;padding:1rem;max-width:860px;"
@@ -995,6 +1243,34 @@ def dashboard(record: dict) -> str:
         f"<li><b>[{html.escape(x['severity'])}/{html.escape(x['kind'])}]</b> "
         f"{html.escape(x['text'])}.</li>" for x in anomaly_list) or \
         "<li>No anomalies. The workshop hums.</li>"
+    policy = record.get("policy") or load_policy()
+    forecast = record.get("forecast") or cost_forecast(record.get("fleet", []), idle=record.get("idle"))
+    sc = forecast["scenarios"]
+    forecast_html = (
+        f"<ul><li>Month <b>{forecast['month']}</b> · confidence "
+        f"<b>{html.escape(forecast['confidence'])}</b> · "
+        f"{forecast['journal_patrols']} patrols over {forecast['journal_span_hours']}h</li>"
+        f"<li>Accrued (observed journal window only): <b>${forecast['accrued_observed_month']:.4f}</b>; "
+        f"remaining {forecast['remaining_days']} days</li>"
+        f"<li>Stay: <b>${sc['stay']['projected_month_total']:.2f}</b> month total "
+        f"(run-rate ${sc['stay']['run_rate_month']:.2f}/month)</li>"
+        f"<li>Idle-stop: <b>${sc['idle_stop']['projected_month_total']:.2f}</b> "
+        f"(saves ${sc['idle_stop']['saves_month']:.2f}/month)</li>"
+        f"<li>Rightsize: <b>${sc['rightsize']['projected_month_total']:.2f}</b> "
+        f"(saves ${sc['rightsize']['saves_month']:.2f}/month)</li>"
+        f"<li>Trend: <b>${sc['trend']['projected_month_total']:.2f}</b> "
+        f"(slope ${forecast['trend_slope_month_per_day']:.2f}/month/day)</li></ul>"
+        f"<p class=src>Assumptions: " + "; ".join(html.escape(a) for a in forecast["assumptions"])
+        + ". <a href='/api/forecast'>JSON</a></p>")
+    policy_html = (
+        f"<ul><li>Fingerprint <b>{policy['fingerprint']}</b> · {html.escape(policy['source'])}</li>"
+        f"<li>Idle threshold <b>{policy['idle_seconds']}s</b> · allowlist "
+        f"<b>{html.escape(str(policy['allow_apps']))}</b> (policy can only narrow the env allowlist)</li>"
+        f"<li>Minimum worthwhile saving <b>${policy['min_saving_month']:.2f}/month</b> · "
+        f"quiet hours UTC <b>{html.escape(str(policy['quiet_hours_utc']))}</b> · "
+        f"mode <b>{policy['action_mode']}</b></li></ul>"
+        f"<p class=src>Read-only for the public: <a href='/policy'>policy page</a> · "
+        f"<a href='/api/policy'>JSON</a>. Changes are journaled.</p>")
     actions = record.get("actions") or []
     action_items = "".join(
         f"<li>elf {html.escape(str(x.get('result')))} "
@@ -1036,12 +1312,14 @@ li{{overflow-wrap:anywhere;margin:.25rem 0}}
 <p class=src>Personal agent living on a Fly.io Sprite · source: {record['source']} · {record['at']}</p>
 <p>{badge}</p>
 <pre>{html.escape(record['brief'])}</pre>
+<h2>End-of-month forecast</h2>{forecast_html}
+<h2>Savings policy</h2>{policy_html}
 <h2>Elf health (reliability)</h2>{health_html}
 <h2>Anomalies (cost/state, with dollars)</h2><ul>{anomaly_items}</ul>
 <h2>Traffic (all apps, confidence-labelled)</h2><ul>{traffic_rows}</ul>
 <h2>Savings</h2>{savings_html}
 <h2>Alerts</h2><ul>{alert_items}</ul>
-<h2>Idle action (mode {ACTION_MODE}, allowlist {html.escape(str(sorted(ALLOW_APPS)))})</h2>
+<h2>Idle action (mode {policy['action_mode']}, allowlist {html.escape(str(policy['allow_apps']))})</h2>
 <ul>{action_items}</ul>
 <h2>Fleet — run-rate ${costs['total_month']:.2f}/month</h2>
 <p class=src>{PRICE_SOURCE}; excludes egress/snapshots.</p>
@@ -1125,10 +1403,13 @@ class Handler(BaseHTTPRequestHandler):
                                     record.get("idle"), record.get("actions"),
                                     record.get("alerts"),
                                     record.get("health") or load_health(),
-                                    record.get("anomalies"))
+                                    record.get("anomalies"),
+                                    policy=record.get("policy") or load_policy(),
+                                    forecast=record.get("forecast") or cost_forecast(
+                                        record.get("fleet", []), idle=record.get("idle")))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds")},
+                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds", "policy", "forecast")},
                  "costs": fleet_costs(record.get("fleet", [])),
                  "savings_report": {k: (record.get("savings_report") or {}).get(k)
                                     for k in ("generated_at", "window_days", "patrols",
@@ -1141,6 +1422,45 @@ class Handler(BaseHTTPRequestHandler):
                  "retry_attempts": RETRY_ATTEMPTS,
                  "anomalies": anomalies(record.get("fleet", []))},
                 indent=2).encode(), "application/json"
+        elif self.path.startswith("/api/forecast"):
+            body, ctype = json.dumps(
+                record.get("forecast") or cost_forecast(
+                    record.get("fleet", []), idle=record.get("idle")),
+                indent=2).encode(), "application/json"
+        elif self.path.startswith("/api/policy"):
+            hist = []
+            try:
+                hist = [json.loads(x) for x in
+                        POLICY_HISTORY.read_text().strip().splitlines()[-20:]][::-1]
+            except Exception:
+                pass
+            body, ctype = json.dumps(
+                {"policy": load_policy(), "read_only": True,
+                 "quiet_now": in_quiet_hours(load_policy()),
+                 "history": hist}, indent=2).encode(), "application/json"
+        elif self.path.startswith("/policy"):
+            pol = load_policy()
+            hist_rows = "".join(
+                f"<li><b>{html.escape(str(h.get('at')))}</b> [{html.escape(str(h.get('fingerprint')))}] "
+                f"idle&gt;={h.get('idle_seconds')}s allowlist {html.escape(str(h.get('allow_apps')))} "
+                f"min ${h.get('min_saving_month')}/month quiet {html.escape(str(h.get('quiet_hours_utc')))} "
+                f"mode {html.escape(str(h.get('action_mode')))}</li>"
+                for h in [json.loads(x) for x in
+                          POLICY_HISTORY.read_text().strip().splitlines()[-20:]][::-1]
+                ) if POLICY_HISTORY.exists() else ""
+            body = (f"<!doctype html><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf savings policy</title><style>{PAGE_CSS}</style>"
+                    f"<body>{NAV}<h1>North Pole Ops Elf — savings policy</h1>"
+                    f"<p>Read-only for the public. The owner edits <code>policy.json</code> "
+                    f"on the Sprite; every change is journaled below. A policy can only "
+                    f"<b>narrow</b> the env allowlist, never widen it, and can only "
+                    f"de-escalate armed to dry-run.</p>"
+                    f"<pre>{html.escape(json.dumps(pol, indent=2))}</pre>"
+                    f"<h2>Policy change journal</h2><ul>{hist_rows or '<li>no policy recorded yet</li>'}</ul>"
+                    f"<p><a href='/api/policy'>JSON</a> · <a href='/api/forecast'>forecast JSON</a> · "
+                    f"<a href='/'>dashboard</a></p></body>").encode()
+            ctype = "text/html; charset=utf-8"
         elif self.path.startswith("/api/history"):
             try:
                 tail = JOURNAL.read_text().strip().splitlines()[-20:]
@@ -1178,6 +1498,13 @@ class Handler(BaseHTTPRequestHandler):
                     f"→ now <b>${r['run_rate_now_month']}/month</b><br>"
                     f"Realized saving <b>${r['realized_saving_month']}/month</b></p>"
                     f"{cost_chart(r.get('points', []))}"
+                    f"<h2>End-of-month forecast</h2>"
+                    f"<p>Confidence {html.escape((record.get('forecast') or cost_forecast(record.get('fleet', []), idle=record.get('idle')))['confidence'])} · "
+                    f"stay ${(record.get('forecast') or cost_forecast(record.get('fleet', []), idle=record.get('idle')))['scenarios']['stay']['projected_month_total']:.2f} · "
+                    f"idle-stop ${(record.get('forecast') or cost_forecast(record.get('fleet', []), idle=record.get('idle')))['scenarios']['idle_stop']['projected_month_total']:.2f} · "
+                    f"rightsize ${(record.get('forecast') or cost_forecast(record.get('fleet', []), idle=record.get('idle')))['scenarios']['rightsize']['projected_month_total']:.2f} · "
+                    f"trend ${(record.get('forecast') or cost_forecast(record.get('fleet', []), idle=record.get('idle')))['scenarios']['trend']['projected_month_total']:.2f} "
+                    f"month total. Assumptions at <a href='/api/forecast'>/api/forecast</a>.</p>"
                     f"<h2>Anomalies now</h2><ul>{anom_rows or '<li>none</li>'}</ul>"
                     f"<h2>Elf actions</h2><ul>{act or '<li>none in window</li>'}</ul>"
                     f"<h2>State changes</h2><ul>{chg or '<li>none in window</li>'}</ul>"
@@ -1196,7 +1523,9 @@ class Handler(BaseHTTPRequestHandler):
 <button onclick="go('/api/costs')">Daily costs</button>
 <button onclick="go('/api/alerts.xml')">Alerts feed</button>
 <button onclick="go('/api/history')">Patrol history</button>
-<button onclick="go('/api/health')">Elf health + anomalies</button></p>
+<button onclick="go('/api/health')">Elf health + anomalies</button>
+<button onclick="go('/api/forecast')">End-of-month forecast</button>
+<button onclick="go('/api/policy')">Savings policy (read-only)</button></p>
 <pre id=out>Pick one. On a phone each button is full-width.</pre>
 <script>
 async function go(u){const o=document.getElementById('out');o.textContent='Asking the elf...';
@@ -1251,6 +1580,12 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
         # Authorized action path, default OFF: needs ELF_TOKEN set in the
         # Sprite env and the same token in X-Elf-Token. Allowlist still
         # applies inside stop_machine; nothing can be deleted here.
+        if self.path.startswith("/api/policy") or self.path.startswith("/policy"):
+            body = b'{"error": "policy is read-only for the public; owner edits policy.json on the Sprite"}'
+            self.send_response(405)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
         if not self.path.startswith("/api/action/stop"):
             self.send_response(404); self.end_headers(); return
         if not ELF_TOKEN or self.headers.get("X-Elf-Token", "") != ELF_TOKEN:

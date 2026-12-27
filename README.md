@@ -186,3 +186,91 @@ is gitignored and never committed.
   "Elf health + anomalies" button on `/try`. Desktop + mobile (390px)
   screenshots audited before shipping; demo video re-recorded from the
   round-6 dashboard with labelled TTS narration.
+
+## Architecture
+
+```text
+  Fly.io Machines API (api.machines.dev)
+            ^  token attached by the gateway, never by the elf
+            |
+  Sprites connector (read-only, policy grants only this Sprite)
+            ^  sprite-env connectors find api.machines.dev
+            |  match=connected -> gateway_base_url, no Authorization header
+  +---------------------------------------------------------------+
+  | Sprite "hackmas" (persistent disk)                            |
+  |                                                               |
+  |  agent.py serve                                               |
+  |    patrol every ELF_POLL_SECONDS (default 900s)               |
+  |      fetch fleet (retry + backoff) -> diff vs snapshot        |
+  |      price machines -> anomalies -> traffic probes            |
+  |      idle check vs policy.json -> would-stop request          |
+  |      forecast + weekly report -> journal/alerts/health        |
+  |    state/  journal.jsonl  alerts.jsonl  reports.jsonl         |
+  |            traffic.jsonl  policy-history.jsonl  health.json   |
+  |            snapshot.json                                      |
+  |    HTTP :8080  dashboard + read-only JSON/Atom (public)       |
+  |                POST /api/action/stop (off unless ELF_TOKEN)   |
+  |                POST /api/policy -> 405 (public read-only)     |
+  +---------------------------------------------------------------+
+            |  idle stop REQUEST in /api/brief (connector is
+            |  read-only: stop POST through it returns HTTP 403)
+            v
+  elf-operator.py (outside the Sprite, flyctl authenticated there)
+    reads /api/policy + /api/brief, intersects allowlists,
+    checks min saving + quiet hours, stops via flyctl. Stop only,
+    never delete. Runs on a 15-minute runtime cron.
+```
+
+Security boundary, in one paragraph: the Machines API token lives only
+in the Sprites connector and is attached by its gateway; the elf sends
+no Authorization header and cannot leak a token it never sees. The
+connector is read-only, so the only write in the whole system is the
+operator's `fly machine stop`, gated by two independent allowlists
+(env + policy, intersected), a minimum-saving floor, and quiet hours.
+Nothing anywhere can delete a machine, app, or volume. Public pages
+serve the last patrol snapshot and re-patrol only when stale, so
+public traffic cannot spam the connector or the journal.
+
+## Run locally / demo (no Sprite needed)
+
+```bash
+python3 agent.py demo     # sample fleet, clearly labelled DEMO DATA
+python3 agent.py once     # one patrol (demo fallback without connector)
+PORT=18080 python3 agent.py serve   # dashboard at http://127.0.0.1:18080
+python3 test_agent.py     # full test suite, stdlib only
+python3 elf-operator.py   # dry-run: what the operator would stop
+```
+
+Endpoints: `/` dashboard, `/try` read-only judge buttons, `/report`
+weekly savings, `/policy` savings policy + change journal, `/history`
+daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
+`/api/policy`, `/api/report`, `/api/costs`, `/api/history`,
+`/api/health`, `/api/alerts.xml` (Atom), `/healthz`.
+
+## Round 7 — forecast, policy, judge docs (2026-12-27)
+
+- **End-of-month forecast** (`/api/forecast`, dashboard, report,
+  brief): accrued cost is step-integrated from the real journal over
+  the observed window only — cost before the first patrol is unknown
+  and excluded, never invented. Remaining days are priced at each
+  scenario's run-rate over a 30-day month: **stay**, **idle-stop**
+  (allowlisted idle machines), **rightsize** (started machines over
+  256MB shrunk to 256MB), and **trend** (least-squares slope of
+  journal run-rates). Confidence is labelled from journal span; a
+  sub-day journal says so instead of dressing up start/stop examples
+  as a trend.
+- **Savings policy** (`policy.json` on the Sprite, `GET /policy` +
+  `/api/policy` read-only for the public, `POST` returns 405):
+  idle threshold, allowlist, minimum worthwhile saving, quiet hours
+  (UTC), action mode. Invariants no policy file can break: the
+  effective allowlist is the intersection of policy and env lists
+  (narrow only, never widen), idle threshold clamps to [60s, 24h],
+  and `armed` in policy still requires armed env (de-escalate only).
+  Every policy fingerprint change is journaled to
+  `state/policy-history.jsonl` and announced in the patrol changes.
+  `elf-operator.py` reads the same policy, intersects it with its own
+  env allowlist, and honours min saving + quiet hours.
+- **Judge docs:** architecture diagram + security boundary + local
+  run/demo instructions above; tests extended to round 7 (forecast
+  scenarios, policy intersection/clamps/quiet/min-saving, policy
+  journal dedupe).

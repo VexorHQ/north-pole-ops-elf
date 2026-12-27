@@ -22,6 +22,7 @@ import os
 import subprocess
 import sys
 import urllib.request
+from datetime import datetime, timezone
 
 BRIEF_URL = os.environ.get(
     "ELF_BRIEF_URL",
@@ -31,11 +32,40 @@ ALLOW_APPS = {a.strip() for a in os.environ.get(
 FLY = os.environ.get("FLY_BIN", os.path.expanduser("~/.local/bin/fly"))
 
 
+def fetch_policy() -> dict:
+    """Read the elf's public read-only policy; intersect with our own
+    env allowlist so neither side alone can widen who may be stopped."""
+    url = BRIEF_URL.replace("/api/brief", "/api/policy")
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        pol = data.get("policy", {})
+        pol["allow_apps"] = sorted(set(pol.get("allow_apps", [])) & ALLOW_APPS)
+        pol["_quiet_now"] = bool(data.get("quiet_now"))
+        return pol
+    except Exception as exc:
+        print(f"operator: policy fetch failed ({exc.__class__.__name__}); "
+              "falling back to env allowlist, min saving $0")
+        return {"allow_apps": sorted(ALLOW_APPS), "min_saving_month": 0.0,
+                "quiet_hours_utc": None, "_quiet_now": False,
+                "fingerprint": "env-fallback"}
+
+
 def main() -> int:
     armed = "--armed" in sys.argv
+    policy = fetch_policy()
+    print(f"operator: policy [{policy.get('fingerprint')}] allowlist "
+          f"{policy['allow_apps']} min saving "
+          f"${policy.get('min_saving_month', 0)}/month quiet "
+          f"{policy.get('quiet_hours_utc')}")
+    if policy.get("_quiet_now"):
+        print("operator: quiet hours in effect; not stopping anything.")
+        return 0
     with urllib.request.urlopen(BRIEF_URL, timeout=30) as resp:
         brief = json.loads(resp.read().decode("utf-8"))
-    idle = [x for x in brief.get("idle", []) if x["app"] in ALLOW_APPS]
+    idle = [x for x in brief.get("idle", [])
+            if x["app"] in policy["allow_apps"]
+            and (x.get("saves_month") or 0) >= policy.get("min_saving_month", 0)]
     print(f"elf brief {brief.get('at')} source={brief.get('source')}")
     if not idle:
         print("operator: no idle allowlisted machine requested. Nothing to do.")

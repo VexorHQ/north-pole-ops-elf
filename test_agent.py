@@ -126,3 +126,63 @@ dash6 = agent.dashboard({**second, "alerts": [], "actions": [],
 assert "Elf health (reliability)" in dash6 and "orphan volume" in dash6
 assert "Try the elf" in dash6 and "/api/alerts.xml" in dash6
 print("ROUND6 TESTS PASS", sorted(kinds6), failed["health"]["last_error"]["kind"])
+
+
+# round 7: forecast scenarios + policy safety invariants
+import json as _json
+from pathlib import Path as _Path
+fleet7 = [
+  {"name": "vexor-elf-workshop", "status": "running", "volumes": [],
+   "machines": [{"id": "m1", "state": "started", "region": "sin",
+                 "updated_at": old_iso,
+                 "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 512},
+                 "rootfs_gb": 0.3}]},
+]
+now7 = datetime.now(timezone.utc)
+records7 = [
+  {"at": (now7 - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), "fleet": fleet7},
+  {"at": (now7 - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+   "fleet": [{**fleet7[0], "machines": [{**fleet7[0]["machines"][0], "state": "stopped"}]}]},
+]
+fc = agent.cost_forecast(fleet7, records7, now=now7,
+                         idle=[{"app": "vexor-elf-workshop", "id": "m1",
+                                "saves_month": 3.0}])
+sc = fc["scenarios"]
+assert fc["journal_patrols"] >= 2 and fc["accrued_observed_month"] > 0, fc
+assert sc["idle_stop"]["saves_month"] == 3.0
+assert sc["idle_stop"]["projected_month_total"] < sc["stay"]["projected_month_total"]
+assert sc["rightsize"]["saves_month"] > 0  # 512MB -> 256MB in sin
+assert sc["trend"]["projected_month_total"] >= 0
+assert any("unknown and excluded" in a for a in fc["assumptions"])
+# policy file can narrow, never widen; clamps + quiet hours + min saving
+pol_path = _Path(agent.POLICY_FILE)
+orig_pol = pol_path.read_text() if pol_path.exists() else None
+try:
+    pol_path.write_text(_json.dumps(
+        {"version": 2, "idle_seconds": 5, "allow_apps": ["vexor-elf-workshop", "evil-app"],
+         "min_saving_month": 99.0, "quiet_hours_utc": {"start": 0, "end": 23},
+         "action_mode": "armed"}))
+    pol = agent.load_policy()
+    assert pol["allow_apps"] == ["vexor-elf-workshop"], pol  # evil-app intersected out
+    assert pol["idle_seconds"] == 60, pol  # clamped
+    assert pol["action_mode"] == "dry-run", pol  # env not armed: de-escalated
+    assert agent.in_quiet_hours(pol, now7.replace(hour=12)) is True
+    assert agent.idle_candidates(fleet7, now=now7, policy=pol) == []  # quiet
+    pol2 = {**pol, "quiet_hours_utc": None}
+    assert agent.idle_candidates(fleet7, now=now7, policy=pol2) == []  # min saving 99
+    pol3 = {**pol2, "min_saving_month": 0.10}
+    assert len(agent.idle_candidates(fleet7, now=now7, policy=pol3)) == 1
+    chg = agent.journal_policy_change(pol)
+    assert chg and "policy" in chg
+    assert agent.journal_policy_change(pol) is None  # dedupe fingerprint
+    dash7 = agent.dashboard({**second, "alerts": [], "actions": [],
+                             "policy": pol3, "forecast": fc})
+    assert "End-of-month forecast" in dash7 and "Savings policy" in dash7
+    assert "Forecast " in agent.brief(fleet7, [], "test", policy=pol3, forecast=fc)
+finally:
+    if orig_pol is None:
+        pol_path.unlink(missing_ok=True)
+    else:
+        pol_path.write_text(orig_pol)
+print("ROUND7 TESTS PASS", fc["current_run_rate_month"],
+      sc["stay"]["projected_month_total"], sc["idle_stop"]["projected_month_total"])
