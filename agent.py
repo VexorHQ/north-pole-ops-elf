@@ -225,7 +225,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-        record = patrol()
+        # Public read-only: serve the last patrol snapshot; only patrol
+        # again when it is stale, so public traffic cannot spam the
+        # connector or the journal. The scheduler keeps it fresh.
+        record = load_snapshot()
+        stale = True
+        if record.get("at"):
+            try:
+                age = (datetime.now(timezone.utc) - datetime.strptime(
+                    record["at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc)).total_seconds()
+                stale = age > POLL_SECONDS
+            except Exception:
+                stale = True
+        if stale or not record.get("fleet") and record.get("source") is None:
+            record = patrol()
+        else:
+            record.setdefault("brief", brief(record.get("fleet", []),
+                                             record.get("changes", []),
+                                             record.get("source", "?")))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
                 {k: record[k] for k in ("at", "source", "fleet", "changes", "brief")},

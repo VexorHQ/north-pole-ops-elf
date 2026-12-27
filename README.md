@@ -28,15 +28,23 @@ fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
 - The agent code is complete and tested locally (stdlib only, see
   below). Demo mode and the dashboard run anywhere Python 3.10+ runs.
 - **Deployed and verified live on 2026-12-27** inside the `hackmas`
-  Sprite (org `vexordev`) as the `elf` service on port 8080
-  (authenticated exposure:
-  https://elf--hackmas--default--vexordev.sprites.app). Inside the
-  Sprite, `sprite-env connectors find api.machines.dev` returns
-  `match: connected`, and `python3 agent.py once` prints a brief with
-  source `Sprites connector -> Machines API`. The org currently has
-  0 Fly apps, so the live brief honestly reports an empty workshop;
-  `demo-real.png` / `demo-real.mp4` show that live dashboard, while
-  `demo-dashboard.png` / `demo.mp4` show labelled sample data.
+  Sprite (org `vexordev`) as the `elf` service on port 8080.
+  **Public read-only dashboard (no login needed):**
+  https://elf--hackmas--default--vexordev.sprites.app — it serves the
+  last patrol snapshot and only re-patrols when stale, so public
+  traffic cannot spam the connector or journal; no token is exposed.
+  Inside the Sprite, `sprite-env connectors find api.machines.dev`
+  returns `match: connected`, and `python3 agent.py once` prints a
+  brief with source `Sprites connector -> Machines API`.
+- **Real fleet verified 2026-12-27:** a minimal example app
+  (`vexor-elf-workshop`, one shared-cpu-1x/256MB nginx machine in
+  `sin`, auto-stop) was created so the elf could patrol a real
+  machine: brief reported `Fleet: 1 app(s), 1 machine(s), 1 started`,
+  journaled `stopped -> started` and later `started -> stopped`
+  when the example machine was stopped again to save credit.
+  `demo-real.png` / `demo-real.mp4` (TTS narration, labelled in the
+  video) show that real fleet; `demo-dashboard.png` / `demo.mp4`
+  show labelled sample data.
 - No token, key, or state file is committed to this repo. The Machines
   API token lives only in the Sprites connector.
 
