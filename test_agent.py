@@ -186,3 +186,60 @@ finally:
         pol_path.write_text(orig_pol)
 print("ROUND7 TESTS PASS", fc["current_run_rate_month"],
       sc["stay"]["projected_month_total"], sc["idle_stop"]["projected_month_total"])
+
+# --- Round 8: what-if simulator, minute quiet hours, judge export ---
+fleet8 = [
+    {"name": "vexor-elf-workshop", "status": "running",
+     "volumes": [{"id": "v1", "name": "elf_toys", "size_gb": 1,
+                  "region": "sin", "attached_machine_id": "gone"}],
+     "machines": [
+        {"id": "m-sin", "state": "started", "region": "sin",
+         "image": "x", "updated_at": "2026-12-27T10:00:00Z",
+         "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256},
+         "rootfs_gb": 0.3},
+        {"id": "m-iad", "state": "stopped", "region": "iad",
+         "image": "x", "updated_at": "2026-12-27T10:00:00Z",
+         "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 512},
+         "rootfs_gb": 0.3}]},
+]
+w = agent.whatif(fleet8)
+acts = {(s["action"], s["target"]): s for s in w["scenarios"]}
+assert w["read_only"] and w["current_run_rate_month"] > 2.7
+assert acts[("stop", "m-sin")]["saves_month"] > 2.7, acts
+assert acts[("stop", "m-iad")]["saves_month"] == 0  # already stopped
+assert acts[("move-region-iad", "m-sin")]["saves_month"] > 0.5
+assert acts[("rightsize-256mb", "m-iad")] is not None
+vol = acts[("delete-volume-simulation", "elf_toys")]
+assert vol["saves_month"] == 0.15 and "SIMULATION ONLY" in vol["note"]
+assert agent.whatif(fleet8, action="stop")["scenarios"] and all(
+    s["action"] == "stop"
+    for s in agent.whatif(fleet8, action="stop")["scenarios"])
+# minute-precision quiet hours, wrap + legacy int hour
+from datetime import datetime as _dt, timezone as _tz
+polq = {"quiet_hours_utc": {"start": "13:05", "end": "13:07"}}
+assert agent.in_quiet_hours(polq, _dt(2026, 12, 27, 13, 6, tzinfo=_tz.utc))
+assert not agent.in_quiet_hours(polq, _dt(2026, 12, 27, 13, 7, tzinfo=_tz.utc))
+assert agent.in_quiet_hours({"quiet_hours_utc": {"start": 23, "end": 1}},
+                            _dt(2026, 12, 27, 0, 30, tzinfo=_tz.utc))
+now8 = _dt(2026, 12, 27, 13, 6, tzinfo=_tz.utc)
+fleet8[0]["machines"][0]["updated_at"] = "2026-12-27T12:00:00Z"
+pol8 = {**agent.load_policy(), "idle_seconds": 60,
+        "min_saving_month": 0.10, "quiet_hours_utc": polq["quiet_hours_utc"]}
+assert agent.idle_candidates(fleet8, now=now8, policy=pol8) == []
+held = agent.idle_candidates(fleet8, now=now8, policy=pol8,
+                             ignore_quiet=True)
+assert len(held) == 1 and held[0]["id"] == "m-sin", held
+assert "Quiet hours: holding" in agent.brief(
+    fleet8, [], "test", policy=pol8, quiet_held=held)
+# export bundle + CSVs carry no secret-shaped fields
+rec8 = {"fleet": fleet8, "forecast": None}
+bundle = agent.export_bundle(rec8)
+assert bundle["read_only"] and bundle["whatif"]["scenarios"]
+assert "token" not in _json.dumps(bundle).lower().replace(
+    "no tokens/secrets", "")
+for kind in ("journal", "alerts", "costs"):
+    text = agent.export_csv(kind, rec8).decode()
+    assert "," in text.splitlines()[0], (kind, text[:80])
+assert "m-sin" in agent.export_csv("costs", rec8).decode()
+print("ROUND8 TESTS PASS", w["current_run_rate_month"],
+      acts[("stop", "m-sin")]["simulated_run_rate_month"])

@@ -245,7 +245,9 @@ Endpoints: `/` dashboard, `/try` read-only judge buttons, `/report`
 weekly savings, `/policy` savings policy + change journal, `/history`
 daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
 `/api/policy`, `/api/report`, `/api/costs`, `/api/history`,
-`/api/health`, `/api/alerts.xml` (Atom), `/healthz`.
+`/api/health`, `/api/alerts.xml` (Atom), `/healthz`,
+`/whatif` + `/api/whatif` simulator, `/api/export.json` +
+`/api/export/{journal,alerts,costs}.csv` judge export.
 
 ## Round 7 — forecast, policy, judge docs (2026-12-27)
 
@@ -274,3 +276,26 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
   run/demo instructions above; tests extended to round 7 (forecast
   scenarios, policy intersection/clamps/quiet/min-saving, policy
   journal dedupe).
+
+## Round 8 — what-if simulator, live quiet hours, judge export (2026-12-27)
+
+- **What-if simulator** (`/whatif` page, `/api/whatif` JSON with
+  `?action=stop|region|rightsize|volume`, `?app=`, `?id=`): pure
+  arithmetic over the last patrol snapshot of the real fleet. Stopping
+  a machine, moving it to iad, rightsizing to 256MB, or deleting an
+  orphan volume are each priced in $/month with assumptions printed.
+  Nothing calls the connector or changes anything; volume deletion is
+  simulation only (the elf has no delete verb anywhere).
+- **Quiet hours, minute precision + proven live:** policy quiet hours
+  accept `"HH:MM"` UTC (legacy int hour still works). During quiet
+  hours the elf journals exactly what it is holding ("quiet hours:
+  holding stop request for … would save $X/month") and the outside
+  operator refuses to stop; after the window the same idle machine is
+  requested and stopped. Proven live 2026-12-27 with a 3-minute quiet
+  window on the example fleet, then the safe policy (idle 900s, no
+  quiet hours) was restored and journaled.
+- **Judge export** (`/api/export.json`, `/api/export/journal.csv`,
+  `/api/export/alerts.csv`, `/api/export/costs.csv`): the same journal,
+  alerts, and costs already shown on the public dashboard, as
+  downloadable JSON/CSV. No tokens or secrets — they never enter the
+  Sprite and are not in these records.

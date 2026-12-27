@@ -22,7 +22,9 @@ Connector discovery, in order:
 from __future__ import annotations
 
 import calendar
+import csv
 import hashlib
+import io
 import html
 import json
 import os
@@ -31,6 +33,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -422,8 +425,15 @@ def load_policy() -> dict:
             q = raw.get("quiet_hours_utc")
             if isinstance(q, dict) and q.get("start") is not None \
                     and q.get("end") is not None:
-                pol["quiet_hours_utc"] = {
-                    "start": int(q["start"]) % 24, "end": int(q["end"]) % 24}
+                # Round 8: "HH:MM" minute precision (or legacy int hour).
+                def _q(v):
+                    s = str(v)
+                    if ":" in s:
+                        h, m = s.split(":", 1)
+                        return f"{int(h) % 24:02d}:{int(m) % 60:02d}"
+                    return int(v) % 24
+                pol["quiet_hours_utc"] = {"start": _q(q["start"]),
+                                          "end": _q(q["end"])}
             if raw.get("action_mode") in ("dry-run", "armed"):
                 # Policy may only de-escalate: armed requires env armed too.
                 pol["action_mode"] = ("armed" if raw["action_mode"] == "armed"
@@ -442,13 +452,24 @@ def load_policy() -> dict:
     return pol
 
 
+def _quiet_minutes(v) -> int:
+    s = str(v)
+    if ":" in s:
+        h, m = s.split(":", 1)
+        return (int(h) % 24) * 60 + int(m) % 60
+    return (int(v) % 24) * 60
+
+
 def in_quiet_hours(policy: dict, now: datetime | None = None) -> bool:
     q = (policy or {}).get("quiet_hours_utc")
     if not q:
         return False
-    hour = (now or datetime.now(timezone.utc)).hour
-    start, end = q["start"], q["end"]
-    return start <= hour < end if start <= end else hour >= start or hour < end
+    now = now or datetime.now(timezone.utc)
+    cur = now.hour * 60 + now.minute
+    start, end = _quiet_minutes(q["start"]), _quiet_minutes(q["end"])
+    if start == end:
+        return False
+    return start <= cur < end if start < end else cur >= start or cur < end
 
 
 def journal_policy_change(policy: dict) -> str | None:
@@ -729,10 +750,11 @@ def probe_traffic(fleet: list[dict], previous: dict) -> dict:
 
 def idle_candidates(fleet: list[dict], now: datetime | None = None,
                     traffic: dict | None = None,
-                    policy: dict | None = None) -> list[dict]:
+                    policy: dict | None = None,
+                    ignore_quiet: bool = False) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     policy = policy or load_policy()
-    if in_quiet_hours(policy, now):
+    if in_quiet_hours(policy, now) and not ignore_quiet:
         return []  # quiet hours: elf watches, never requests a stop
     out = []
     for a in fleet:
@@ -834,6 +856,153 @@ def stop_machine(gateway: str | None, app: str, mid: str) -> dict:
                 "app": app, "id": mid}
 
 
+def whatif(fleet: list[dict], app: str | None = None,
+           machine_id: str | None = None,
+           action: str | None = None) -> dict:
+    """Round 8: read-only what-if simulator over the REAL fleet.
+
+    Pure arithmetic on the last patrol snapshot: stopping a machine,
+    moving it to a cheaper known region, rightsizing memory to 256MB,
+    or deleting an orphan volume are priced in $/month with assumptions
+    printed. Nothing here calls the connector or changes anything; the
+    elf still cannot delete, and volume deletion is simulation only.
+    """
+    current_total = fleet_costs(fleet)["total_month"]
+    scenarios = []
+
+    def add(kind, app_name, target, new_total, note):
+        scenarios.append({
+            "action": kind, "app": app_name, "target": target,
+            "current_run_rate_month": current_total,
+            "simulated_run_rate_month": round(new_total, 2),
+            "delta_month": round(new_total - current_total, 2),
+            "saves_month": round(current_total - new_total, 2),
+            "note": note})
+
+    for a in fleet:
+        if app and a["name"] != app:
+            continue
+        attached = {m["id"] for m in a["machines"]}
+        for m in a["machines"]:
+            if machine_id and m["id"] != machine_id:
+                continue
+            c = machine_cost(m)
+            if not action or action == "stop":
+                if m["state"] == "started":
+                    add("stop", a["name"], m["id"],
+                        current_total - c["current_month"]
+                        + (c["stopped_month"] or 0),
+                        f"started ${c['started_month']}/month -> stopped "
+                        f"rootfs rent ${c['stopped_month']}/month; restart "
+                        "later costs the started rate again")
+                else:
+                    add("stop", a["name"], m["id"], current_total,
+                        f"already {m['state']}: stopping saves $0 now; "
+                        f"starting it would cost ${c['started_month']}/month")
+            if not action or action == "region":
+                for region in ("iad",):
+                    if m.get("region") == region:
+                        continue
+                    moved = machine_cost({**m, "region": region})
+                    cur = (moved["started_month"] if m["state"] == "started"
+                           else c["current_month"])
+                    add(f"move-region-{region}", a["name"], m["id"],
+                        current_total - c["current_month"] + cur,
+                        f"{m.get('region')} -> {region}: started rate "
+                        f"${c['started_month']} -> ${moved['started_month']}"
+                        "/month (region factor from pricing docs example; "
+                        "latency/data-residency not priced)")
+            if not action or action == "rightsize":
+                mem = int((m.get("guest") or {}).get("memory_mb", 256))
+                if mem > 256:
+                    smaller = machine_cost({**m, "guest": {
+                        **(m.get("guest") or {}), "memory_mb": 256}})
+                    cur = (smaller["started_month"]
+                           if m["state"] == "started" else c["current_month"])
+                    add("rightsize-256mb", a["name"], m["id"],
+                        current_total - c["current_month"] + cur,
+                        f"{mem}MB -> 256MB: started rate "
+                        f"${c['started_month']} -> "
+                        f"${smaller['started_month']}/month; only safe if "
+                        "the app fits in 256MB (elf cannot know)")
+        if not machine_id and (not action or action == "volume"):
+            for v in a.get("volumes", []):
+                rent = round(v.get("size_gb", 0) * VOLUME_GB_MONTH, 2)
+                orphan = v.get("attached_machine_id") not in attached
+                add("delete-volume-simulation", a["name"],
+                    v.get("name") or v.get("id"),
+                    current_total - rent,
+                    f"{v.get('size_gb')}GB volume rent ${rent}/month; "
+                    + ("attached to no machine (orphan)" if orphan else
+                       f"attached to {v.get('attached_machine_id')}")
+                    + "; SIMULATION ONLY — the elf never deletes, and "
+                      "deleting a volume destroys its data")
+    scenarios.sort(key=lambda s: -s["saves_month"])
+    return {"generated_at": now_iso(), "read_only": True,
+            "current_run_rate_month": current_total,
+            "scenarios": scenarios,
+            "assumptions": [
+                "priced from the last patrol snapshot of the real fleet; "
+                "no connector call, nothing is changed",
+                PRICE_SOURCE + "; 30-day month; excludes egress/snapshots",
+                "stop keeps rootfs rent; region move uses docs region "
+                "factors (unknown regions are floor estimates)",
+                "volume deletion is simulated only and would destroy data; "
+                "the elf has no delete verb anywhere"],
+            "source": PRICE_SOURCE}
+
+
+def export_bundle(record: dict) -> dict:
+    """Round 8: public judge export — journal/alerts/costs, no secrets.
+
+    Only fields already shown on the public dashboard are included;
+    tokens never enter the Sprite and are not in any of these records.
+    """
+    journal = [{k: r.get(k) for k in
+                ("at", "source", "changes", "gap_seconds", "error")}
+               for r in journal_records(500)]
+    return {"generated_at": now_iso(), "read_only": True,
+            "note": "same data as the public dashboard; no tokens/secrets",
+            "fleet": record.get("fleet", []),
+            "costs": fleet_costs(record.get("fleet", [])),
+            "daily_costs": cost_history(),
+            "journal": journal,
+            "alerts": list(reversed(recent_alerts(500))),
+            "policy": load_policy(),
+            "forecast": record.get("forecast"),
+            "whatif": whatif(record.get("fleet", []))}
+
+
+def export_csv(kind: str, record: dict) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    if kind == "journal":
+        w.writerow(["at", "source", "gap_seconds", "change"])
+        for r in journal_records(500):
+            for change in (r.get("changes") or [""]):
+                w.writerow([r.get("at"), r.get("source"),
+                            r.get("gap_seconds") or "", change])
+    elif kind == "alerts":
+        w.writerow(["at", "kind", "text"])
+        for a in reversed(recent_alerts(500)):
+            w.writerow([a.get("at"), a.get("kind"), a.get("text")])
+    elif kind == "costs":
+        w.writerow(["app", "id", "state", "region", "size",
+                    "started_month", "stopped_month", "current_month"])
+        for c in fleet_costs(record.get("fleet", []))["per_machine"]:
+            w.writerow([c["app"], c["id"], c["state"], c["region"],
+                        c["size"], c["started_month"], c["stopped_month"],
+                        c["current_month"]])
+        w.writerow([])
+        w.writerow(["day", "run_rate_month", "apps", "machines"])
+        for d in cost_history():
+            w.writerow([d["day"], d["total_month"], d["apps"],
+                        d["machines"]])
+    else:
+        raise ValueError(kind)
+    return buf.getvalue().encode()
+
+
 def brief(fleet: list[dict], changes: list[str], source: str,
           traffic: dict | None = None,
           idle: list[dict] | None = None,
@@ -842,7 +1011,8 @@ def brief(fleet: list[dict], changes: list[str], source: str,
           health: dict | None = None,
           anomaly_list: list[dict] | None = None,
           policy: dict | None = None,
-          forecast: dict | None = None) -> str:
+          forecast: dict | None = None,
+          quiet_held: list[dict] | None = None) -> str:
     lines = [f"North Pole Ops Elf brief — {now_iso()} (source: {source})"]
     total = sum(len(a["machines"]) for a in fleet)
     running = sum(1 for a in fleet for m in a["machines"] if m["state"] == "started")
@@ -893,6 +1063,11 @@ def brief(fleet: list[dict], changes: list[str], source: str,
             f"no state change for {x['idle_seconds']}s (threshold "
             f"{(policy or load_policy())['idle_seconds']}s); "
             f"stopping saves ${x['saves_month']}/month.")
+    for x in quiet_held or []:
+        lines.append(
+            f"Quiet hours: holding stop request for {x['app']}/{x['id']} "
+            f"(idle {x['idle_seconds']}s, would save "
+            f"${x['saves_month']}/month) until quiet hours end.")
     for x in actions or []:
         lines.append(f"Action: elf {x['result']} {x['app']}/{x['id']} "
                      f"(mode {(policy or load_policy())['action_mode']}, "
@@ -1094,6 +1269,16 @@ def patrol(force_demo: bool = False) -> dict:
         changes = changes + [policy_change]
     traffic = probe_traffic(fleet, previous) if gateway else {}
     idle = idle_candidates(fleet, traffic=traffic, policy=policy) if gateway else []
+    # Round 8: quiet hours proven live — journal what is being held.
+    quiet_held = []
+    if gateway and in_quiet_hours(policy):
+        quiet_held = idle_candidates(fleet, traffic=traffic, policy=policy,
+                                     ignore_quiet=True)
+        for x in quiet_held:
+            changes = changes + [
+                f"quiet hours: holding stop request for "
+                f"{x['app']}/{x['id']} idle {x['idle_seconds']}s "
+                f"(would save ${x['saves_month']}/month)"]
     actions = []
     for x in idle:
         if policy["action_mode"] == "armed":
@@ -1105,7 +1290,8 @@ def patrol(force_demo: bool = False) -> dict:
     anomaly_list = anomalies(fleet, journal_records() + [{"changes": changes, "fleet": fleet}])
     record = {"at": now_iso(), "source": source, "fleet": fleet,
               "savings_report": report or savings_report(),
-              "changes": changes, "idle": idle, "actions": actions, "traffic": traffic,
+              "changes": changes, "idle": idle, "quiet_held": quiet_held,
+              "actions": actions, "traffic": traffic,
               "alerts": recent_alerts(), "health": health,
               "gap_seconds": gap, "anomalies": anomaly_list,
               "policy": policy,
@@ -1117,7 +1303,8 @@ def patrol(force_demo: bool = False) -> dict:
     SNAPSHOT.write_text(json.dumps(record, indent=2))
     record["brief"] = brief(fleet, changes, source, traffic, idle, actions,
                             recent_alerts(), health, anomaly_list,
-                            policy=policy, forecast=record["forecast"])
+                            policy=policy, forecast=record["forecast"],
+                            quiet_held=quiet_held)
     record["costs"] = fleet_costs(fleet)
     return record
 
@@ -1167,7 +1354,7 @@ def cost_chart(points: list[dict]) -> str:
 NAV = ("<nav class=nav aria-label='Elf pages'>"
        "<a href='/'>Dashboard</a><a href='/try'>Try the elf</a>"
        "<a href='/report'>Savings report</a><a href='/policy'>Policy</a>"
-       "<a href='/history'>History</a>"
+       "<a href='/whatif'>What-if</a><a href='/history'>History</a>"
        "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
 PAGE_CSS = ("*{box-sizing:border-box}body{font-family:Georgia,serif;"
             "background:#fff8e7;color:#33241a;padding:1rem;max-width:860px;"
@@ -1406,10 +1593,11 @@ class Handler(BaseHTTPRequestHandler):
                                     record.get("anomalies"),
                                     policy=record.get("policy") or load_policy(),
                                     forecast=record.get("forecast") or cost_forecast(
-                                        record.get("fleet", []), idle=record.get("idle")))
+                                        record.get("fleet", []), idle=record.get("idle")),
+                                    quiet_held=record.get("quiet_held"))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds", "policy", "forecast")},
+                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "quiet_held", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds", "policy", "forecast")},
                  "costs": fleet_costs(record.get("fleet", [])),
                  "savings_report": {k: (record.get("savings_report") or {}).get(k)
                                     for k in ("generated_at", "window_days", "patrols",
@@ -1461,6 +1649,55 @@ class Handler(BaseHTTPRequestHandler):
                     f"<p><a href='/api/policy'>JSON</a> · <a href='/api/forecast'>forecast JSON</a> · "
                     f"<a href='/'>dashboard</a></p></body>").encode()
             ctype = "text/html; charset=utf-8"
+        elif self.path.startswith("/api/whatif"):
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            body, ctype = json.dumps(whatif(
+                record.get("fleet", []),
+                app=(q.get("app") or [None])[0],
+                machine_id=(q.get("id") or [None])[0],
+                action=(q.get("action") or [None])[0]),
+                indent=2).encode(), "application/json"
+        elif self.path.startswith("/whatif"):
+            w = whatif(record.get("fleet", []))
+            rows = "".join(
+                f"<li><b>{html.escape(s['action'])}</b> "
+                f"{html.escape(s['app'])}/{html.escape(str(s['target']))}: "
+                f"${s['current_run_rate_month']:.2f} → "
+                f"${s['simulated_run_rate_month']:.2f}/month "
+                f"(saves ${s['saves_month']:.2f}/month)<br>"
+                f"<small>{html.escape(s['note'])}</small></li>"
+                for s in w["scenarios"])
+            body = (f"<!doctype html><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf what-if simulator</title><style>{PAGE_CSS}</style>"
+                    f"<body>{NAV}<h1>What-if simulator (read-only)</h1>"
+                    f"<p>Simulated from the real fleet's last patrol. "
+                    f"Nothing here changes anything. Current run-rate "
+                    f"<b>${w['current_run_rate_month']:.2f}/month</b>.</p>"
+                    f"<p>Try: <a href='/api/whatif?action=stop'>stop scenarios</a> · "
+                    f"<a href='/api/whatif?action=region'>region moves</a> · "
+                    f"<a href='/api/whatif?action=rightsize'>rightsize</a> · "
+                    f"<a href='/api/whatif?action=volume'>volumes</a> · "
+                    f"<a href='/api/whatif'>all JSON</a></p>"
+                    f"<ul>{rows or '<li>no scenarios (empty fleet)</li>'}</ul>"
+                    f"<h2>Assumptions</h2><ul>"
+                    + "".join(f"<li>{html.escape(x)}</li>"
+                              for x in w["assumptions"])
+                    + "</ul></body>").encode()
+            ctype = "text/html; charset=utf-8"
+        elif self.path.startswith("/api/export/"):
+            kind = self.path.split("/api/export/", 1)[1].split("?")[0]
+            if kind.endswith(".csv") and kind[:-4] in (
+                    "journal", "alerts", "costs"):
+                body, ctype = export_csv(kind[:-4], record), \
+                    "text/csv; charset=utf-8"
+            else:
+                body, ctype = b'{"error": "journal.csv|alerts.csv|costs.csv"}', \
+                    "application/json"
+        elif self.path.startswith("/api/export.json"):
+            body, ctype = json.dumps(export_bundle(record),
+                                     indent=2).encode(), "application/json"
         elif self.path.startswith("/api/history"):
             try:
                 tail = JOURNAL.read_text().strip().splitlines()[-20:]
@@ -1525,7 +1762,13 @@ class Handler(BaseHTTPRequestHandler):
 <button onclick="go('/api/history')">Patrol history</button>
 <button onclick="go('/api/health')">Elf health + anomalies</button>
 <button onclick="go('/api/forecast')">End-of-month forecast</button>
-<button onclick="go('/api/policy')">Savings policy (read-only)</button></p>
+<button onclick="go('/api/policy')">Savings policy (read-only)</button>
+<button onclick="go('/api/whatif')">What-if simulator</button>
+<button onclick="go('/api/export.json')">Export bundle (JSON)</button></p>
+<p>Downloads: <a href='/api/export/journal.csv'>journal.csv</a> ·
+<a href='/api/export/alerts.csv'>alerts.csv</a> ·
+<a href='/api/export/costs.csv'>costs.csv</a> ·
+<a href='/api/export.json'>export.json</a></p>
 <pre id=out>Pick one. On a phone each button is full-width.</pre>
 <script>
 async function go(u){const o=document.getElementById('out');o.textContent='Asking the elf...';
@@ -1580,8 +1823,9 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
         # Authorized action path, default OFF: needs ELF_TOKEN set in the
         # Sprite env and the same token in X-Elf-Token. Allowlist still
         # applies inside stop_machine; nothing can be deleted here.
-        if self.path.startswith("/api/policy") or self.path.startswith("/policy"):
-            body = b'{"error": "policy is read-only for the public; owner edits policy.json on the Sprite"}'
+        if self.path.startswith(("/api/policy", "/policy", "/api/whatif",
+                                 "/whatif", "/api/export")):
+            body = b'{"error": "read-only for the public; simulation/export changes nothing"}'
             self.send_response(405)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
