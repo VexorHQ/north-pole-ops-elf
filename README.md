@@ -1,0 +1,78 @@
+# North Pole Ops Elf 🎄
+
+A personal agent that lives on a Fly.io Sprite and watches your Fly.io
+fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
+
+## What it does
+
+- Patrols your Fly.io apps and machines through a **Sprites connector**
+  (custom connector to `api.machines.dev`). The Machines API token stays
+  in the connector — it never enters the Sprite, so nothing the agent
+  runs can leak it.
+- Journals every patrol to the Sprite's persistent disk
+  (`state/journal.jsonl`) and diffs against the previous snapshot:
+  machines that appeared, vanished, or changed state.
+- Serves a gloriously tacky sweater dashboard (`/`) and JSON endpoints:
+  - `GET /api/brief` — latest patrol: fleet, changes, and a
+    plain-language brief (fleet size, what's stuck, what changed since
+    last patrol, what to do about it — not log soup).
+  - `GET /api/history` — the last 20 patrols from the journal
+    (time, source, changes).
+  - `GET /healthz` — `{"ok": true}`.
+- Honest about its source: if no connector is reachable it serves
+  built-in sample data and says `DEMO DATA` in the brief and on the
+  dashboard instead of pretending the sample fleet is real.
+
+## Status (honest)
+
+- The agent code is complete and tested locally (stdlib only, see
+  below). Demo mode and the dashboard run anywhere Python 3.10+ runs.
+- A Fly.io Sprite named `hackmas` exists and was running when last
+  checked, and a read-only Machines API Sprites connector has been
+  created for it. **Deploying this agent inside the Sprite and
+  verifying a live patrol against the real fleet is still in
+  progress** — until that is verified end to end, treat any screenshot
+  or video of the dashboard as `DEMO DATA`, not live fleet data.
+- No token, key, or state file is committed to this repo. The Machines
+  API token lives only in the Sprites connector.
+
+## Run it
+
+```bash
+python3 agent.py once    # one patrol, print the brief
+python3 agent.py serve   # dashboard on :8080 (PORT env to change)
+python3 agent.py demo    # sample data, no connector needed
+python3 test_agent.py    # tests
+```
+
+Standard library only — nothing to install on the Sprite.
+
+Environment variables (all optional):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLY_ORG` | `vexordev` | Fly.io org slug to patrol |
+| `ELF_STATE_DIR` | `./state` | journal + snapshot directory |
+| `ELF_POLL_SECONDS` | `900` | patrol interval note for `serve` |
+| `PORT` | `8080` | dashboard port |
+| `GATEWAY_BASE_URL` | unset | connector gateway base URL override |
+
+## How the connector is found
+
+1. `$GATEWAY_BASE_URL` if set, else
+2. `sprite-env connectors find api.machines.dev --json` inside the
+   Sprite, using `connector.gateway_base_url` when `match` is
+   `connected`, else
+3. labelled demo data (`DEMO DATA (no connector found)`).
+
+Calls go to `{gateway}/v1/apps?org_slug=vexordev` and
+`{gateway}/v1/apps/{app}/machines` with **no Authorization header** —
+the gateway identifies the Sprite and attaches the stored token.
+
+## Deploy to the Sprite
+
+Copy `agent.py` into the `hackmas` Sprite and run `python3 agent.py
+serve`. The connector (Machines API, read-only, name prefix `hackmas`)
+must grant this Sprite access in its policy. State (`state/`) belongs
+on the Sprite's persistent disk so the journal survives restarts; it
+is gitignored and never committed.
