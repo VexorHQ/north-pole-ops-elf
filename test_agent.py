@@ -36,3 +36,24 @@ demo_costs = agent.fleet_costs(agent.DEMO_APPS)
 assert demo_costs["total_month"] > 2.19, demo_costs  # incl. 10GB volume $1.50
 assert "$" in agent.brief(agent.DEMO_APPS, [], "DEMO")
 print("COST TESTS PASS", demo_costs["total_month"])
+
+# round 3: idle detection is allowlist-only, alerts dedupe, dashboard svg
+from datetime import datetime, timezone, timedelta
+old_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+fleet_idle = [
+    {"name": "vexor-elf-workshop", "machines": [
+        {"id": "m1", "state": "started", "region": "sin", "updated_at": old_iso,
+         "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256}, "rootfs_gb": 0.3}]},
+    {"name": "someone-elses-app", "machines": [
+        {"id": "m2", "state": "started", "region": "sin", "updated_at": old_iso,
+         "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256}, "rootfs_gb": 0.3}]},
+]
+idle = agent.idle_candidates(fleet_idle)
+assert len(idle) == 1 and idle[0]["id"] == "m1" and idle[0]["saves_month"] > 2, idle
+assert agent.stop_machine(None, "someone-elses-app", "m2")["result"] == "refused-not-allowlisted"
+a1 = agent.make_alerts(["vexor-elf-workshop/m1: started -> stopped"], [])
+a2 = agent.make_alerts(["vexor-elf-workshop/m1: started -> stopped"], [])
+assert len(a1) == 1 and a2 == [], (a1, a2)
+dash = agent.dashboard({**second, "alerts": agent.recent_alerts(), "actions": []})
+assert "<svg" in dash and "Alerts" in dash and "🎄" not in dash
+print("ROUND3 TESTS PASS", idle[0]["saves_month"])

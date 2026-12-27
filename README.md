@@ -1,4 +1,4 @@
-# North Pole Ops Elf 🎄
+# North Pole Ops Elf
 
 A personal agent that lives on a Fly.io Sprite and watches your Fly.io
 fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
@@ -25,6 +25,20 @@ fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
   - `GET /api/history` — the last 20 patrols from the journal
     (time, source, changes).
   - `GET /healthz` — `{"ok": true}`.
+- **Alerts:** every state change and action becomes a deduped alert in
+  `state/alerts.jsonl`, shown as a badge + history on the dashboard and
+  the latest alert in the brief.
+- **Idle action, safely gated:** a started allowlisted machine with no
+  state change observed for `ELF_IDLE_SECONDS` (default 900; the elf
+  has no traffic data and says so) is flagged with its $/month saving.
+  Default mode is dry-run. Proven 2026-12-27: the connector is
+  read-only — a stop POST through it returns HTTP 403 — so the elf
+  *requests* the stop in its brief/journal and `elf-operator.py`,
+  running outside the Sprite where flyctl is authenticated, re-checks
+  the allowlist and executes it. Full real cycle verified that day:
+  idle 128s detected, operator stopped the machine, next patrol
+  journaled `started -> stopped`, run-rate $2.97 -> $0.23/month.
+  Nothing outside the allowlist can be stopped; nothing can be deleted.
 - Honest about its source: if no connector is reachable it serves
   built-in sample data and says `DEMO DATA` in the brief and on the
   dashboard instead of pretending the sample fleet is real.
@@ -48,7 +62,7 @@ fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
   a 1GB volume. Patrol brief with one started: fleet run-rate
   **$2.97/month**; after stopping everything to save credit:
   **$0.23/month** (rootfs + volume rent), journaled
-  `started -> stopped`. `demo-real.png` / `demo-real.mp4` (43s, TTS
+  `started -> stopped`. `demo-real.png` / `demo-real.mp4` (33s, TTS
   narration labelled in the video) show that real fleet and its
   prices; `demo-dashboard.png` / `demo.mp4` show labelled sample data.
 - No token, key, or state file is committed to this repo. The Machines
@@ -74,7 +88,10 @@ Environment variables (all optional):
 | `ELF_POLL_SECONDS` | `900` | background patrol interval in `serve` |
 | `PORT` | `8080` | dashboard port |
 | `GATEWAY_BASE_URL` | unset | connector gateway base URL override |
-| `ELF_TOKEN` | unset | if set, dashboard/API require `X-Elf-Token` header or `?key=` |
+| `ELF_TOKEN` | unset | if set, dashboard/API require `X-Elf-Token` header or `?key=`; also gates `POST /api/action/stop` (disabled when unset) |
+| `ELF_ALLOW_APPS` | `vexor-elf-workshop` | comma list; only these apps can ever be idle-stopped |
+| `ELF_IDLE_SECONDS` | `900` | started with no state change this long = idle candidate |
+| `ELF_ACTION_MODE` | `dry-run` | `armed` attempts the stop through the connector (read-only: HTTP 403) |
 
 ## How the connector is found
 

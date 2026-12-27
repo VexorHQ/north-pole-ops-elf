@@ -40,6 +40,16 @@ JOURNAL = STATE_DIR / "journal.jsonl"
 SNAPSHOT = STATE_DIR / "snapshot.json"
 POLL_SECONDS = int(os.environ.get("ELF_POLL_SECONDS", "900"))
 PORT = int(os.environ.get("PORT", "8080"))
+# Round 3: real action, safely gated. Only allowlisted apps can ever be
+# stopped, the default mode is dry-run (report only), and arming is an
+# explicit env choice by the owner. Idle = started with no state change
+# observed for ELF_IDLE_SECONDS (updated_at is the last state change;
+# the elf has no traffic data and says so).
+ALLOW_APPS = {a.strip() for a in os.environ.get(
+    "ELF_ALLOW_APPS", "vexor-elf-workshop").split(",") if a.strip()}
+IDLE_SECONDS = int(os.environ.get("ELF_IDLE_SECONDS", "900"))
+ACTION_MODE = os.environ.get("ELF_ACTION_MODE", "dry-run")  # dry-run|armed
+ALERTS = STATE_DIR / "alerts.jsonl"
 
 DEMO_APPS = [
     {"name": "hackmas", "status": "running", "volumes": [], "machines": [
@@ -150,6 +160,15 @@ def api_get(gateway: str, path: str):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def api_post(gateway: str, path: str):
+    req = urllib.request.Request(gateway + path, data=b"{}", method="POST",
+                                 headers={"Accept": "application/json",
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        body = resp.read().decode("utf-8", "replace")
+        return resp.status, body[:300]
+
+
 def fetch_fleet(gateway: str) -> list[dict]:
     apps = api_get(gateway, f"/v1/apps?org_slug={ORG}")
     fleet = []
@@ -257,7 +276,90 @@ def recommendations(fleet: list[dict]) -> list[str]:
     return recs or ["nothing to fix. Let the elf patrol again later."]
 
 
-def brief(fleet: list[dict], changes: list[str], source: str) -> str:
+def idle_candidates(fleet: list[dict], now: datetime | None = None) -> list[dict]:
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for a in fleet:
+        if a["name"] not in ALLOW_APPS:
+            continue
+        for m in a["machines"]:
+            if m["state"] != "started":
+                continue
+            try:
+                then = datetime.strptime(m["updated_at"][:19],
+                                         "%Y-%m-%dT%H:%M:%S").replace(
+                                             tzinfo=timezone.utc)
+                idle_s = (now - then).total_seconds()
+            except Exception:
+                continue
+            if idle_s >= IDLE_SECONDS:
+                c = machine_cost(m)
+                save = None
+                if c["stopped_month"] is not None:
+                    save = round(c["started_month"] - c["stopped_month"], 2)
+                out.append({"app": a["name"], "id": m["id"],
+                            "idle_seconds": int(idle_s),
+                            "started_month": c["started_month"],
+                            "stopped_month": c["stopped_month"],
+                            "saves_month": save})
+    return out
+
+
+def make_alerts(changes: list[str], actions: list[dict]) -> list[dict]:
+    """One alert per real state change / action; diff already dedupes
+    repeated patrols, and identical consecutive alerts are dropped."""
+    alerts = [{"at": now_iso(), "kind": "state-change", "text": c}
+              for c in changes if "first patrol" not in c]
+    alerts += [{"at": now_iso(), "kind": "action",
+                "text": f"elf {x['result']}: {x['app']}/{x['id']} "
+                        f"idle {x['idle_seconds']}s, saves "
+                        f"${x['saves_month']}/month" if x.get("saves_month")
+                        is not None else
+                        f"elf {x['result']}: {x['app']}/{x['id']}"}
+               for x in actions]
+    try:
+        last = [json.loads(x)["text"] for x in
+                ALERTS.read_text().strip().splitlines()[-5:]]
+    except Exception:
+        last = []
+    fresh = [a for a in alerts if a["text"] not in last]
+    if fresh:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with ALERTS.open("a") as fh:
+            for a in fresh:
+                fh.write(json.dumps(a) + "\n")
+    return fresh
+
+
+def recent_alerts(n: int = 10) -> list[dict]:
+    try:
+        return [json.loads(x) for x in
+                ALERTS.read_text().strip().splitlines()[-n:]][::-1]
+    except Exception:
+        return []
+
+
+def stop_machine(gateway: str | None, app: str, mid: str) -> dict:
+    """The only write the elf can ever make: stop an allowlisted machine."""
+    if app not in ALLOW_APPS:
+        return {"result": "refused-not-allowlisted", "app": app, "id": mid}
+    if not gateway:
+        return {"result": "no-connector", "app": app, "id": mid}
+    try:
+        status, _ = api_post(gateway, f"/v1/apps/{app}/machines/{mid}/stop")
+        return {"result": f"stopped (HTTP {status})", "app": app, "id": mid}
+    except urllib.error.HTTPError as exc:
+        return {"result": f"connector-refused-write (HTTP {exc.code})",
+                "app": app, "id": mid}
+    except Exception as exc:
+        return {"result": f"stop-failed ({exc.__class__.__name__})",
+                "app": app, "id": mid}
+
+
+def brief(fleet: list[dict], changes: list[str], source: str,
+          idle: list[dict] | None = None,
+          actions: list[dict] | None = None,
+          alerts: list[dict] | None = None) -> str:
     lines = [f"North Pole Ops Elf brief — {now_iso()} (source: {source})"]
     total = sum(len(a["machines"]) for a in fleet)
     running = sum(1 for a in fleet for m in a["machines"] if m["state"] == "started")
@@ -282,6 +384,16 @@ def brief(fleet: list[dict], changes: list[str], source: str) -> str:
         lines.append(f"Fleet run-rate: ${costs['total_month']:.2f}/month "
                      f"({PRICE_SOURCE}; excludes egress/snapshots).")
     lines.append("Elf suggests: " + "; ".join(recommendations(fleet)))
+    for x in idle or []:
+        lines.append(
+            f"Idle: {x['app']}/{x['id']} started with no state change "
+            f"observed for {x['idle_seconds']}s (threshold {IDLE_SECONDS}s); "
+            f"stopping saves ${x['saves_month']}/month.")
+    for x in actions or []:
+        lines.append(f"Action: elf {x['result']} {x['app']}/{x['id']} "
+                     f"(mode {ACTION_MODE}, allowlist {sorted(ALLOW_APPS)}).")
+    if alerts:
+        lines.append("Alert: " + alerts[0]["text"])
     return "\n".join(lines)
 
 
@@ -295,13 +407,40 @@ def patrol(force_demo: bool = False) -> dict:
     previous = load_snapshot()
     changes = diff_fleet(previous.get("fleet", []), fleet) if previous else \
         ["first patrol: baseline recorded"]
-    record = {"at": now_iso(), "source": source, "fleet": fleet, "changes": changes}
+    idle = idle_candidates(fleet) if gateway else []
+    actions = []
+    for x in idle:
+        if ACTION_MODE == "armed":
+            actions.append({**x, **stop_machine(gateway, x["app"], x["id"])})
+        else:
+            actions.append({**x, "result": "would-stop (dry-run)"})
+    alerts = make_alerts(changes, actions)
+    record = {"at": now_iso(), "source": source, "fleet": fleet,
+              "changes": changes, "idle": idle, "actions": actions,
+              "alerts": recent_alerts()}
     with JOURNAL.open("a") as fh:
         fh.write(json.dumps(record) + "\n")
     SNAPSHOT.write_text(json.dumps(record, indent=2))
-    record["brief"] = brief(fleet, changes, source)
+    record["brief"] = brief(fleet, changes, source, idle, actions, recent_alerts())
     record["costs"] = fleet_costs(fleet)
     return record
+
+
+SVG_TREE = ('<svg width="34" height="34" viewBox="0 0 24 24" fill="none" '
+            'aria-hidden="true"><path d="M12 2l4 6h-2.5L18 14h-3l3.5 5H5.5L9 14H6l4.5-6H8z" '
+            'fill="#14532d" stroke="#facc15" stroke-width="1.2"/>'
+            '<rect x="11" y="19" width="2" height="3" fill="#7c2d12"/>'
+            '<circle cx="12" cy="9" r="1.4" fill="#ef4444"/>'
+            '<circle cx="9.5" cy="14" r="1.2" fill="#38bdf8"/>'
+            '<circle cx="14.5" cy="16" r="1.2" fill="#facc15"/></svg>')
+SVG_BELL = ('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" '
+            'aria-hidden="true"><path d="M12 3a6 6 0 0 0-6 6c0 5-2 6-2 6h16s-2-1-2-6a6 6 0 0 0-6-6z" '
+            'fill="#facc15" stroke="#7a1020" stroke-width="1.4"/>'
+            '<circle cx="12" cy="19" r="2" fill="#ef4444"/></svg>')
+SVG_SOCK = ('<svg width="30" height="30" viewBox="0 0 24 24" fill="none" '
+            'aria-hidden="true"><path d="M8 3h7v8l4 4a4 4 0 0 1-6 5l-5-5z" '
+            'fill="#b91c1c" stroke="#fff8e7" stroke-width="1.2"/>'
+            '<path d="M8 7h7M9.5 13l3 3" stroke="#14532d" stroke-width="2"/></svg>')
 
 
 def dashboard(record: dict) -> str:
@@ -316,26 +455,60 @@ def dashboard(record: dict) -> str:
         "<tr><td colspan=5>No machines yet.</td></tr>"
     costs = fleet_costs(record["fleet"])
     changes = "".join(f"<li>{html.escape(c)}</li>" for c in record["changes"]) or "<li>No changes.</li>"
-    return f"""<!doctype html><html><head><meta charset=utf-8>
+    alerts = record.get("alerts") or recent_alerts()
+    alert_items = "".join(
+        f"<li><b>{html.escape(a.get('at',''))}</b> {html.escape(a.get('text',''))}</li>"
+        for a in alerts) or "<li>No alerts yet. The bell is silent.</li>"
+    badge = (f'<span class="badge">{SVG_BELL} {len(alerts)} alert(s) · latest: '
+             f'{html.escape(alerts[0]["text"])}</span>') if alerts else \
+            f'<span class="badge">{SVG_BELL} no alerts</span>'
+    actions = record.get("actions") or []
+    action_items = "".join(
+        f"<li>elf {html.escape(str(x.get('result')))} "
+        f"{html.escape(str(x.get('app')))}/{html.escape(str(x.get('id')))}"
+        f" — idle {x.get('idle_seconds')}s, saves ${x.get('saves_month')}/month</li>"
+        for x in actions) or "<li>No idle action this patrol.</li>"
+    knit = ("repeating-linear-gradient(0deg,#7a1020 0 34px,#facc15 34px 40px,"
+            "#14532d 40px 74px,#38bdf8 74px 80px,#b91c1c 80px 114px,"
+            "#fff8e7 114px 120px)")
+    zig = ("linear-gradient(135deg,#facc15 25%,transparent 25%) -10px 0/20px 20px,"
+           "linear-gradient(225deg,#facc15 25%,transparent 25%) -10px 0/20px 20px")
+    return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
 <title>North Pole Ops Elf</title><style>
-body{{font-family:Georgia,serif;background:#7a1020;color:#fff8e7;margin:0;padding:2rem;
-background-image:repeating-linear-gradient(45deg,#7a1020 0 28px,#14532d 28px 56px,#7a1020 56px 84px)}}
-.card{{background:#fff8e7;color:#33241a;border:6px dashed #14532d;border-radius:18px;
-padding:1.5rem;max-width:860px;margin:auto;box-shadow:0 12px 40px #0008}}
-h1{{margin:.2rem 0}} .src{{font-style:italic}} table{{width:100%;border-collapse:collapse}}
-td,th{{border-bottom:2px dotted #b91c1c;padding:.45rem;text-align:left}}
-pre{{white-space:pre-wrap;background:#14532d;color:#fff8e7;padding:1rem;border-radius:10px}}
+*{{box-sizing:border-box}}
+body{{font-family:Georgia,serif;color:#fff8e7;margin:0;padding:1rem;background:{knit}}}
+.card{{background:#fff8e7;color:#33241a;border:8px solid #14532d;outline:5px dashed #b91c1c;
+outline-offset:-16px;border-radius:22px;padding:1.4rem;max-width:900px;margin:auto;
+box-shadow:0 14px 44px #000a}}
+.zig{{height:20px;background:{zig};margin:.6rem 0}}
+h1{{margin:.2rem 0;font-size:clamp(1.5rem,6vw,2.4rem);color:#7a1020;
+text-shadow:2px 2px 0 #facc15,-1px -1px 0 #38bdf8}}
+h2{{color:#14532d;border-bottom:4px dotted #b91c1c;padding-bottom:.2rem}}
+.src{{font-style:italic}} .badge{{display:inline-flex;gap:.4rem;align-items:center;
+background:#7a1020;color:#facc15;border:3px dashed #facc15;border-radius:999px;
+padding:.35rem .8rem;font-weight:bold;max-width:100%;overflow-wrap:anywhere}}
+.tbl{{overflow-x:auto}} table{{width:100%;border-collapse:collapse;min-width:560px}}
+td,th{{border-bottom:2px dotted #b91c1c;padding:.45rem;text-align:left;overflow-wrap:anywhere}}
+pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;color:#fff8e7;
+padding:1rem;border-radius:10px;border:4px dashed #facc15}}
+li{{overflow-wrap:anywhere;margin:.25rem 0}}
 </style></head><body><div class=card>
-<h1>🎄 North Pole Ops Elf 🧦</h1>
+<h1>{SVG_TREE} North Pole Ops Elf {SVG_SOCK}</h1>
+<div class=zig></div>
 <p class=src>Personal agent living on a Fly.io Sprite · source: {record['source']} · {record['at']}</p>
+<p>{badge}</p>
 <pre>{html.escape(record['brief'])}</pre>
+<h2>Alerts</h2><ul>{alert_items}</ul>
+<h2>Idle action (mode {ACTION_MODE}, allowlist {html.escape(str(sorted(ALLOW_APPS)))})</h2>
+<ul>{action_items}</ul>
 <h2>Fleet — run-rate ${costs['total_month']:.2f}/month</h2>
 <p class=src>{PRICE_SOURCE}; excludes egress/snapshots.</p>
-<table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Size &amp; cost</th></tr>{rows}</table>
+<div class=tbl><table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Size &amp; cost</th></tr>{rows}</table></div>
 <h2>Since last patrol</h2><ul>{changes}</ul>
-<p>Token stays in the Sprites connector. This elf never sees it.</p>
+<div class=zig></div>
+<p>Token stays in the Sprites connector. This elf never sees it. Stopping is allowlist-only, dry-run by default, and journaled.</p>
 </div></body></html>"""
-
 
 ELF_TOKEN = os.environ.get("ELF_TOKEN", "")
 
@@ -372,12 +545,14 @@ class Handler(BaseHTTPRequestHandler):
         if stale or not record.get("fleet") and record.get("source") is None:
             record = patrol()
         else:
-            record.setdefault("brief", brief(record.get("fleet", []),
-                                             record.get("changes", []),
-                                             record.get("source", "?")))
+            record["brief"] = brief(record.get("fleet", []),
+                                    record.get("changes", []),
+                                    record.get("source", "?"),
+                                    record.get("idle"), record.get("actions"),
+                                    record.get("alerts"))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {**{k: record[k] for k in ("at", "source", "fleet", "changes", "brief")},
+                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts")},
                  "costs": fleet_costs(record.get("fleet", []))},
                 indent=2).encode(), "application/json"
         elif self.path.startswith("/api/history"):
@@ -398,6 +573,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        # Authorized action path, default OFF: needs ELF_TOKEN set in the
+        # Sprite env and the same token in X-Elf-Token. Allowlist still
+        # applies inside stop_machine; nothing can be deleted here.
+        if not self.path.startswith("/api/action/stop"):
+            self.send_response(404); self.end_headers(); return
+        if not ELF_TOKEN or self.headers.get("X-Elf-Token", "") != ELF_TOKEN:
+            body = b'{"error": "action disabled or elf token required"}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n) or b"{}")
+            result = stop_machine(discover_gateway(),
+                                  str(req.get("app", "")), str(req.get("id", "")))
+            make_alerts([], [{**result, "idle_seconds": 0, "saves_month": None}])
+            body = json.dumps(result).encode()
+            self.send_response(200)
+        except Exception as exc:
+            body = json.dumps({"error": exc.__class__.__name__}).encode()
+            self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
 
     def log_message(self, *args):
         pass
