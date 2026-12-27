@@ -57,3 +57,27 @@ assert len(a1) == 1 and a2 == [], (a1, a2)
 dash = agent.dashboard({**second, "alerts": agent.recent_alerts(), "actions": []})
 assert "<svg" in dash and "Alerts" in dash and "🎄" not in dash
 print("ROUND3 TESTS PASS", idle[0]["saves_month"])
+
+# round 5: traffic confidence labels, weekly report, chart, try page data
+fleet5 = [{"name": "vexor-elf-workshop", "machines": [
+    {"id": "m1", "state": "started", "region": "sin", "updated_at": old_iso,
+     "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256}, "rootfs_gb": 0.3}]},
+  {"name": "plain-app", "machines": [
+    {"id": "m9", "state": "started", "region": "iad", "updated_at": old_iso,
+     "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256}, "rootfs_gb": 0.3}]}]
+# estimated fingerprint change blocks idle even for allowlisted app
+tr_est = {"vexor-elf-workshop": {"confidence": "estimated", "ok": True,
+                                 "fingerprint_changed": True}}
+assert agent.idle_candidates(fleet5, traffic=tr_est) == []
+tr_known = {"vexor-elf-workshop": {"confidence": "known", "ok": True,
+                                   "external_delta": 0}}
+idle5 = agent.idle_candidates(fleet5, traffic=tr_known)
+assert len(idle5) == 1 and idle5[0]["traffic_confidence"] == "known", idle5
+rep = agent.savings_report()
+assert rep["window_days"] == 7 and "realized_saving_month" in rep, rep
+chart = agent.cost_chart([{"total_month": 2.97}, {"total_month": 0.23}])
+assert "<svg" in chart and "peak $2.97" in chart and "now $0.23" in chart
+dash5 = agent.dashboard({**second, "alerts": [], "actions": [],
+                         "traffic": tr_est, "savings_report": rep})
+assert "Traffic (all apps" in dash5 and "Weekly savings report" in dash5
+print("ROUND5 TESTS PASS", rep["patrols"], rep["realized_saving_month"])

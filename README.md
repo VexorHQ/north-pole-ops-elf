@@ -130,3 +130,27 @@ is gitignored and never committed.
 - **Cost history + rightsizing:** `/api/costs` daily run-rate from the
   journal, `/history` page for judges, and rightsizing suggestions with
   dollar savings (e.g. 512MB -> 256MB).
+
+## Round 5 — large scale (2026-12-27)
+
+- **Traffic for every app, confidence-labelled:** `known` when the app
+  exposes `/count` (external requests measured apart from elf probes),
+  `estimated` when it only answers a generic probe (response fingerprint:
+  status, bytes, etag, server, last-modified; a changed fingerprint
+  blocks idle, and is never presented as a request count), `unknown`
+  when unreachable. Machine events from the Machines API ride along.
+  Proven live on a two-app fleet: `vexor-elf-workshop` [known] and
+  `vexor-elf-toyshop` [estimated] (plain nginx, no counter), 3 machines
+  across sin/iad/fra.
+- **Weekly savings report:** scheduled inside the agent
+  (`ELF_REPORT_SECONDS`, default 7 days), stored on the Sprite disk,
+  announced via the Atom feed/webhook, shareable at `/report`, JSON at
+  `/api/report`. Live proof: run-rate peak $5.50/month -> $0.27/month,
+  realized saving $5.23/month over 38 patrols.
+- **Cost chart + try-it page:** inline SVG run-rate chart on the
+  dashboard and report (no JS/CDN), and `/try` — read-only buttons that
+  call the elf's live API (brief, report, costs, alerts, history).
+  Nothing on that page can stop, delete, or change anything.
+- **Live-cycle demo:** machine start -> external traffic -> idle
+  detected (110s, delta 0) -> alert -> operator stop -> run-rate falls,
+  recorded from the real dashboard with labelled TTS narration.
