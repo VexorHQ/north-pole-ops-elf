@@ -92,6 +92,13 @@ RATE_LIMIT_PER_MIN = int(os.environ.get("ELF_RATE_LIMIT_PER_MIN", "60"))
 # X-Elf-Cache, so cached data can never masquerade as a fresh patrol;
 # /healthz is never cached.
 RESPONSE_CACHE_SECONDS = int(os.environ.get("ELF_RESPONSE_CACHE_SECONDS", "30"))
+# Round 13 (skill v2: API docs + journal retention + measured coverage):
+# the journal grows one line per patrol forever on the Sprite disk, so
+# old lines compact into an aggregate archive (counts/span/peak kept,
+# raw lines beyond the cap dropped, labelled). Default cap is far
+# above today's journal, so nothing real is compacted yet.
+JOURNAL_MAX_LINES = int(os.environ.get("ELF_JOURNAL_MAX_LINES", "5000"))
+ARCHIVE = STATE_DIR / "archive.json"
 _RESPONSE_CACHE = {}
 _RESPONSE_CACHE_LOCK = threading.Lock()
 
@@ -350,6 +357,92 @@ def journal_records(n: int = 200) -> list[dict]:
         return [json.loads(x) for x in JOURNAL.read_text().strip().splitlines()[-n:]]
     except Exception:
         return []
+
+
+def compact_journal(max_lines: int | None = None) -> dict | None:
+    """Round 13 retention: when the journal exceeds the cap, fold the
+    oldest lines into state/archive.json aggregates (patrol count, time
+    span, peak run-rate, change/alert counts) and keep the newest
+    max_lines raw. Aggregates accumulate across compactions, so totals
+    stay honest; raw detail beyond the cap is gone and the archive
+    says so. Returns the archive summary when it compacted, else None."""
+    cap = JOURNAL_MAX_LINES if max_lines is None else max_lines
+    if cap < 10:
+        return None
+    try:
+        lines = JOURNAL.read_text().strip().splitlines()
+    except Exception:
+        return None
+    if len(lines) <= cap:
+        return None
+    old, keep = lines[:-cap], lines[-cap:]
+    archive = {}
+    try:
+        archive = json.loads(ARCHIVE.read_text())
+    except Exception:
+        pass
+    peak = archive.get("peak_run_rate_month") or 0
+    changes = archive.get("changes") or 0
+    errors = archive.get("failed_patrols") or 0
+    first_at = archive.get("first_at")
+    last_at = archive.get("last_at")
+    for line in old:
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        first_at = first_at or r.get("at")
+        last_at = r.get("at") or last_at
+        changes += len(r.get("changes") or [])
+        errors += 1 if r.get("error") else 0
+        if r.get("fleet"):
+            peak = max(peak, fleet_costs(r["fleet"])["total_month"])
+    archive = {
+        "compacted_patrols": (archive.get("compacted_patrols") or 0) + len(old),
+        "first_at": first_at, "last_at": last_at,
+        "peak_run_rate_month": round(peak, 2), "changes": changes,
+        "failed_patrols": errors, "cap_lines": cap,
+        "note": "raw journal lines beyond the cap were compacted into "
+                "these aggregates; newest lines stay raw",
+        "updated_at": now_iso(),
+    }
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _tmp = ARCHIVE.with_suffix(".tmp")
+    _tmp.write_text(json.dumps(archive, indent=2))
+    _tmp.replace(ARCHIVE)
+    _jtmp = JOURNAL.with_suffix(".tmp")
+    _jtmp.write_text("\n".join(keep) + "\n")
+    _jtmp.replace(JOURNAL)
+    return archive
+
+
+def patrol_coverage(records: list[dict] | None = None) -> dict:
+    """Round 13 measured coverage: of the observed journal window, how
+    much time sits between patrols at the expected interval vs in
+    gaps (Sprite asleep). Honest labels: this measures journal
+    coverage, not uptime of anything else."""
+    records = records if records is not None else journal_records(5000)
+    times = [t for t in (parse_iso(r.get("at", "")) for r in records) if t]
+    if len(times) < 2:
+        return {"patrols": len(times), "window_seconds": 0,
+                "gap_seconds_total": 0, "gaps": 0,
+                "coverage_pct": None,
+                "note": "need at least 2 patrols to measure coverage"}
+    window = (times[-1] - times[0]).total_seconds()
+    gap_total, gaps = 0.0, 0
+    for a, b in zip(times, times[1:]):
+        delta = (b - a).total_seconds()
+        if delta > GAP_SECONDS:
+            gaps += 1
+            gap_total += delta - POLL_SECONDS
+    coverage = round(100 * max(0.0, window - gap_total) / window, 1) \
+        if window else None
+    return {"patrols": len(times), "window_seconds": int(window),
+            "gap_seconds_total": int(gap_total), "gaps": gaps,
+            "coverage_pct": coverage,
+            "expected_interval_seconds": POLL_SECONDS,
+            "note": "journal coverage of the observed window; gap time "
+                    "beyond one expected interval counts as uncovered"}
 
 
 def anomalies(fleet: list[dict], records: list[dict] | None = None) -> list[dict]:
@@ -1519,6 +1612,7 @@ def _patrol_once(force_demo: bool = False) -> dict:
                   "gap_seconds": gap, "alerts": recent_alerts()}
         with JOURNAL.open("a") as fh:
             fh.write(json.dumps(record) + "\n")
+        compact_journal()
         shown = {**record, "fleet": fleet, "traffic": previous.get("traffic", {}),
                  "idle": [], "actions": [],
                  "savings_report": previous.get("savings_report") or savings_report()}
@@ -1583,6 +1677,7 @@ def _patrol_once(force_demo: bool = False) -> dict:
               "policy": policy, "forecast": forecast, "budget": budget}
     with JOURNAL.open("a") as fh:
         fh.write(json.dumps(record) + "\n")
+    compact_journal()
     _tmp = SNAPSHOT.with_suffix(".tmp")
     _tmp.write_text(json.dumps(record, indent=2))
     _tmp.replace(SNAPSHOT)  # atomic: concurrent readers never see torn JSON
@@ -1651,7 +1746,7 @@ NAV = ("<a class=skip href='#main'>Skip to content</a>"
        "<a href='/report'>Savings report</a><a href='/policy'>Policy</a>"
        "<a href='/whatif'>What-if</a><a href='/budget'>Budget</a>"
        "<a href='/timeline'>Timeline</a><a href='/history'>History</a>"
-       "<a href='/status'>Status</a>"
+       "<a href='/status'>Status</a><a href='/api'>API</a>"
        "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
 PAGE_CSS = ("*{box-sizing:border-box;font-variant-numeric:tabular-nums}"
             "body{font-family:Georgia,serif;"
@@ -1890,7 +1985,8 @@ SECURITY_HEADERS = (
 )
 GET_ROUTES = {
     "/", "/healthz", "/policy", "/budget", "/timeline", "/whatif",
-    "/report", "/try", "/history", "/status",
+    "/report", "/try", "/history", "/status", "/api",
+    "/api/openapi.json",
     "/assets/elf.css", "/assets/try.js", "/api/status",
     "/api/brief", "/api/health", "/api/forecast", "/api/policy",
     "/api/budget", "/api/timeline", "/api/whatif", "/api/export.json",
@@ -1913,6 +2009,63 @@ def safe_limit(raw, default=200, lo=1, hi=500) -> int:
 
 
 
+ROUTE_DOCS = {
+    "/": "Sweater dashboard (HTML)", "/healthz": "Liveness, never cached",
+    "/policy": "Savings policy page (read-only)",
+    "/budget": "Budget guard page", "/timeline": "Judge timeline page",
+    "/whatif": "What-if simulator page", "/report": "Savings report page",
+    "/try": "Read-only try-it page", "/history": "History page",
+    "/status": "One-screen status page", "/api": "API index page",
+    "/assets/elf.css": "Stylesheet", "/assets/try.js": "Try-it script",
+    "/api/status": "Status summary JSON",
+    "/api/brief": "Latest patrol brief + fleet + costs JSON",
+    "/api/health": "Elf health, anomalies, rate limit JSON",
+    "/api/forecast": "Month-end cost forecast JSON",
+    "/api/policy": "Savings policy JSON (read-only)",
+    "/api/budget": "Budget guard JSON",
+    "/api/timeline": "Timeline JSON (?app= ?kind= ?limit=)",
+    "/api/whatif": "What-if scenarios JSON (?action= ?app= ?id=)",
+    "/api/export.json": "Full export bundle JSON",
+    "/api/history": "Last 20 patrols JSON",
+    "/api/alerts.xml": "Alerts Atom feed",
+    "/api/report": "Weekly savings report JSON",
+    "/api/costs": "Daily cost run-rate JSON",
+    "/api/export/journal.csv": "Journal CSV",
+    "/api/export/alerts.csv": "Alerts CSV",
+    "/api/export/costs.csv": "Costs CSV",
+    "/api/openapi.json": "This OpenAPI 3.1 description",
+}
+
+
+def openapi_spec() -> dict:
+    """Round 13: machine-readable API description generated from the
+    exact route table, so docs can never drift from what is served.
+    A test asserts spec paths == GET_ROUTES."""
+    paths = {}
+    for route in sorted(GET_ROUTES):
+        ctype = ("text/html" if route in ("/", "/policy", "/budget",
+                 "/timeline", "/whatif", "/report", "/try", "/history",
+                 "/status", "/api")
+                 else "text/css" if route.endswith(".css")
+                 else "text/javascript" if route.endswith(".js")
+                 else "text/csv" if route.endswith(".csv")
+                 else "application/atom+xml" if route.endswith(".xml")
+                 else "application/json")
+        paths[route] = {"get": {
+            "summary": ROUTE_DOCS.get(route, route),
+            "responses": {"200": {"description": "OK", "content": {
+                ctype: {"schema": {"type": "object"}}}},
+                "404": {"description": "No such elf route"},
+                "429": {"description": "Heavy-endpoint rate limit"}}}}
+    return {"openapi": "3.1.0",
+            "info": {"title": "North Pole Ops Elf API", "version": "13",
+                     "description": "Read-only public API of the elf on "
+                     "its Fly.io Sprite. Nothing here can stop, delete, "
+                     "or change anything; the only action endpoint is "
+                     "token-gated, allowlist-only, and off by default."},
+            "paths": paths}
+
+
 def status_summary(record):
     """One-screen public status: is the elf awake, what does the fleet
     cost, is anything wrong. Derived only from the last patrol record."""
@@ -1929,7 +2082,7 @@ def status_summary(record):
     except Exception:
         pass
     return {
-        "agent": "North Pole Ops Elf", "round": 12,
+        "agent": "North Pole Ops Elf", "round": 13,
         "source": record.get("source"), "last_patrol_at": at,
         "last_patrol_age_seconds": age,
         "apps": len(fleet), "machines": len(machines),
@@ -1939,6 +2092,9 @@ def status_summary(record):
         "anomalies": len(anomalies(fleet)),
         "consecutive_failures": health.get("consecutive_failures", 0),
         "last_error": (health.get("last_error") or {}).get("kind"),
+        "coverage": patrol_coverage(),
+        "journal_archive": (json.loads(ARCHIVE.read_text())
+                            if ARCHIVE.exists() else None),
     }
 
 
@@ -2373,8 +2529,31 @@ class Handler(BaseHTTPRequestHandler):
                     f"<div class=stat><b>{html.escape(str(st['budget_level']))}</b>budget level</div>"
                     f"<div class=stat><b>{st['anomalies']}</b>anomalies flagged</div>"
                     f"<div class=stat><b>{st['consecutive_failures']}</b>consecutive patrol failures</div>"
+                    f"<div class=stat><b>{st['coverage']['coverage_pct']}%</b>"
+                    f"journal coverage, {st['coverage']['patrols']} patrols, "
+                    f"{st['coverage']['gaps']} gap(s)</div>"
                     f"</div><p>JSON: <a href='/api/status'>/api/status</a> · "
                     f"<a href='/'>dashboard</a></p></main></body></html>").encode()
+            ctype = "text/html; charset=utf-8"
+        elif self.route() == "/api/openapi.json":
+            body, ctype = json.dumps(openapi_spec(),
+                                     indent=2).encode(), "application/json"
+        elif self.route() == "/api":
+            rows = "".join(
+                f"<li><a href='{r}'><code>{r}</code></a> — "
+                f"{html.escape(ROUTE_DOCS.get(r, ''))}</li>"
+                for r in sorted(GET_ROUTES))
+            body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf API</title>"
+                    f"<link rel=stylesheet href=/assets/elf.css></head>"
+                    f"<body>{NAV}<main id=main tabindex=-1>"
+                    f"<h1>North Pole Ops Elf API</h1>"
+                    f"<p>Read-only public API, generated from the exact "
+                    f"route table the elf serves. Machine-readable: "
+                    f"<a href='/api/openapi.json'>OpenAPI 3.1</a>. "
+                    f"Nothing here can stop, delete, or change anything.</p>"
+                    f"<ul>{rows}</ul></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
         elif self.route() == "/healthz":
             body, ctype = b'{"ok": true}', "application/json"

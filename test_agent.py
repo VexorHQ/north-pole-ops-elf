@@ -1,3 +1,4 @@
+import pathlib
 import os, tempfile
 os.environ["ELF_STATE_DIR"] = tempfile.mkdtemp()
 import agent
@@ -400,7 +401,7 @@ assert "/assets/elf.css" in agent.GET_ROUTES and "/status" in agent.GET_ROUTES
 assert "tabular-nums" in agent.ELF_CSS and "body.dash" in agent.ELF_CSS
 assert "addEventListener" in agent.TRY_JS and "data-url" in agent.TRY_JS
 st12 = agent.status_summary(second)
-assert st12["round"] == 12 and st12["apps"] >= 1 and "run_rate_month" in st12
+assert st12["round"] == 13 and st12["apps"] >= 1 and "run_rate_month" in st12
 _srv2 = _Srv(("127.0.0.1", 0), agent.Handler)
 _port = _srv2.server_address[1]
 _th.Thread(target=_srv2.serve_forever, daemon=True).start()
@@ -422,3 +423,37 @@ try:
 finally:
     _srv2.shutdown()
 print("ROUND12 TESTS PASS", len(agent.GET_ROUTES))
+
+# Round 13: OpenAPI from route table, journal retention, coverage
+spec13 = agent.openapi_spec()
+assert spec13["openapi"] == "3.1.0"
+assert set(spec13["paths"]) == agent.GET_ROUTES, (
+    set(spec13["paths"]) ^ agent.GET_ROUTES)
+assert all(r in agent.ROUTE_DOCS for r in agent.GET_ROUTES)
+cov13 = agent.patrol_coverage([
+    {"at": "2026-12-27T00:00:00Z"}, {"at": "2026-12-27T00:15:00Z"},
+    {"at": "2026-12-27T02:15:00Z"}])
+assert cov13["patrols"] == 3 and cov13["gaps"] == 1, cov13
+assert cov13["gap_seconds_total"] == 7200 - agent.POLL_SECONDS, cov13
+assert 0 < cov13["coverage_pct"] < 100, cov13
+assert agent.patrol_coverage([])["coverage_pct"] is None
+import tempfile as _tf
+with _tf.TemporaryDirectory() as _td:
+    _old_j, _old_a, _old_s = agent.JOURNAL, agent.ARCHIVE, agent.STATE_DIR
+    agent.STATE_DIR = pathlib.Path(_td)
+    agent.JOURNAL = agent.STATE_DIR / "journal.jsonl"
+    agent.ARCHIVE = agent.STATE_DIR / "archive.json"
+    try:
+        with agent.JOURNAL.open("w") as fh:
+            for i in range(25):
+                fh.write(_json.dumps(
+                    {"at": f"2026-12-27T00:{i:02d}:00Z",
+                     "changes": ["x"], "fleet": second.get("fleet")}) + "\n")
+        arch = agent.compact_journal(max_lines=10)
+        assert arch and arch["compacted_patrols"] == 15, arch
+        assert len(agent.JOURNAL.read_text().strip().splitlines()) == 10
+        assert arch["changes"] == 15 and arch["peak_run_rate_month"] > 0
+        assert agent.compact_journal(max_lines=10) is None
+    finally:
+        agent.JOURNAL, agent.ARCHIVE, agent.STATE_DIR = _old_j, _old_a, _old_s
+print("ROUND13 TESTS PASS", len(agent.GET_ROUTES))

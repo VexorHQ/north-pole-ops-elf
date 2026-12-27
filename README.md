@@ -380,3 +380,13 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
 - **Captions:** `demo-real.srt` is now a sentence transcript of the
   exact narration script fed to the TTS, timed from the measured
   duration of each synthesized sentence, labelled `[TTS narration]`.
+- **API docs that cannot drift:** `/api` index page plus
+  `/api/openapi.json` (OpenAPI 3.1) generated from the exact route
+  table the elf serves; a test asserts spec paths == served routes.
+- **Journal retention:** past `ELF_JOURNAL_MAX_LINES` (default 5000)
+  the oldest journal lines compact into `state/archive.json`
+  aggregates (patrol count, span, peak run-rate, changes, failures);
+  newest lines stay raw. Nothing real has compacted yet.
+- **Measured coverage:** `/api/status` reports journal coverage of
+  the observed window (patrols, gaps, uncovered seconds, percent) —
+  gap time while the Sprite slept counts against it, out loud.
