@@ -329,3 +329,24 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
   rejected count in `/api/health`). Proven live: 40 concurrent mixed
   requests all returned 200 with the journal unchanged, and an
   80-request what-if burst returned 43x 200 + 37x 429.
+
+## Round 10 — submit readiness, latency, accessibility (2026-12-27)
+
+- **Submission package** (`SUBMIT.md`): copy-paste answers for every
+  real field of the official Hack-mas form (checked 27 Dec 2026),
+  with only the X-post link pending. Nothing is submitted until the
+  owner approves and posts; deadline 2 Jan 2027 15.00 WIB.
+- **Latency:** public GET responses are cached in memory for 30s
+  (`ELF_RESPONSE_CACHE_SECONDS`, far below the 900s patrol interval),
+  gzipped when the client accepts it, and carry `ETag` (conditional
+  requests get 304), `Cache-Control: public, max-age=30,
+  stale-while-revalidate=60`, `Age` and `X-Elf-Cache: hit|miss`, so
+  cached data can never masquerade as a fresh patrol. `/healthz` is
+  `no-store` and never cached.
+- **Accessibility:** skip-to-content link, `<main>` landmark and
+  `lang=en` on every page, visible `:focus-visible` outlines,
+  table caption + `scope=col`, chart `aria-label` with the actual
+  peak/low/now values, `aria-live` on the try-page output, and
+  `prefers-reduced-motion` support. Measured contrast: body text
+  14.09:1, headings 10.32:1 / 8.60:1, nav 8.60:1, badge/button
+  7.13:1 — all above WCAG AAA 7:1 for normal text.

@@ -320,3 +320,24 @@ dash9 = agent.dashboard({**second, "alerts": [], "actions": [],
 assert "Budget guard (50/80/100%)" in dash9 and "/timeline" in dash9
 print("ROUND9 TESTS PASS", g9["level"], g9["pct_of_budget"],
       tl["total_matching"], limit)
+
+# --- Round 10: response cache/etag + accessibility ---
+assert agent.etag_for(b"elf") == agent.etag_for(b"elf")
+assert agent.etag_for(b"elf") != agent.etag_for(b"elf2")
+agent._RESPONSE_CACHE.clear()
+agent.cache_put("/x", b"hello", "text/plain")
+hit = agent.cache_get("/x")
+assert hit and hit[0] == b"hello" and hit[2] < 1
+agent._RESPONSE_CACHE["/old"] = (agent.time.time() - 9999, b"stale", "text/plain")
+assert agent.cache_get("/old") is None  # expired never served
+agent._RESPONSE_CACHE.clear()
+dash10 = agent.dashboard({**second, "alerts": [], "actions": []})
+for needle in ("Skip to content", "<main class=card id=main",
+               "scope=col", "<caption>Fleet machines",
+               "focus-visible", "lang=en"):
+    assert needle in dash10, needle
+assert "Skip to content" in agent.NAV and "focus-visible" in agent.PAGE_CSS
+assert "aria-live=polite" in open(agent.__file__).read()
+chart10 = agent.cost_chart([{"total_month": 5.50}, {"total_month": 0.27}])
+assert "peak $5.50 per month" in chart10 and "now $0.27" in chart10
+print("ROUND10 TESTS PASS", agent.RESPONSE_CACHE_SECONDS)
