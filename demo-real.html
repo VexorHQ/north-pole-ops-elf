@@ -21,24 +21,27 @@ li{overflow-wrap:anywhere;margin:.25rem 0}
 </style></head><body><div class=card>
 <h1><svg width="34" height="34" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2l4 6h-2.5L18 14h-3l3.5 5H5.5L9 14H6l4.5-6H8z" fill="#14532d" stroke="#facc15" stroke-width="1.2"/><rect x="11" y="19" width="2" height="3" fill="#7c2d12"/><circle cx="12" cy="9" r="1.4" fill="#ef4444"/><circle cx="9.5" cy="14" r="1.2" fill="#38bdf8"/><circle cx="14.5" cy="16" r="1.2" fill="#facc15"/></svg> North Pole Ops Elf <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 3h7v8l4 4a4 4 0 0 1-6 5l-5-5z" fill="#b91c1c" stroke="#fff8e7" stroke-width="1.2"/><path d="M8 7h7M9.5 13l3 3" stroke="#14532d" stroke-width="2"/></svg></h1>
 <div class=zig></div>
-<p class=src>Personal agent living on a Fly.io Sprite · source: Sprites connector -> Machines API · 2026-12-27T10:53:26Z</p>
-<p><span class="badge"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3a6 6 0 0 0-6 6c0 5-2 6-2 6h16s-2-1-2-6a6 6 0 0 0-6-6z" fill="#facc15" stroke="#7a1020" stroke-width="1.4"/><circle cx="12" cy="19" r="2" fill="#ef4444"/></svg> 5 alert(s) · latest: vexor-elf-workshop/185d015b569068: started -&gt; stopped</span></p>
-<pre>North Pole Ops Elf brief — 2026-12-27T10:53:31Z (source: Sprites connector -&gt; Machines API)
-Fleet: 1 app(s), 2 machine(s), 0 started.
+<p class=src>Personal agent living on a Fly.io Sprite · source: Sprites connector -> Machines API · 2026-12-27T11:03:13Z</p>
+<p><span class="badge"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3a6 6 0 0 0-6 6c0 5-2 6-2 6h16s-2-1-2-6a6 6 0 0 0-6-6z" fill="#facc15" stroke="#7a1020" stroke-width="1.4"/><circle cx="12" cy="19" r="2" fill="#ef4444"/></svg> 7 alert(s) · latest: elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 178s, saves $2.74/month</span></p>
+<pre>North Pole Ops Elf brief — 2026-12-27T11:03:37Z (source: Sprites connector -&gt; Machines API)
+Fleet: 1 app(s), 2 machine(s), 1 started.
 Needs you: nothing stuck. Cocoa earned.
 Since last patrol: no changes.
 Cost vexor-elf-workshop/8e37e7a74e5778: shared-cpu-1x/512MB in iad, stopped = $0.04/month; started would be $3.69/month.
-Cost vexor-elf-workshop/185d015b569068: shared-cpu-1x/256MB in sin, stopped = $0.04/month; started would be $2.78/month.
+Cost vexor-elf-workshop/185d015b569068: shared-cpu-1x/256MB in sin, started = $2.78/month; started would be $2.78/month.
 Cost vexor-elf-workshop/volumes: volume in -, 1GB = $0.15/month; started would be $0.15/month.
-Fleet run-rate: $0.23/month (Fly.io pricing docs, checked 2026-12-27; excludes egress/snapshots).
-Elf suggests: vexor-elf-workshop/8e37e7a74e5778 stopped still costs $0.04/month rootfs (app volumes add $0.15/month); destroying it saves that, waking it costs $3.69/month; vexor-elf-workshop/185d015b569068 stopped still costs $0.04/month rootfs (app volumes add $0.15/month); destroying it saves that, waking it costs $2.78/month
-Alert: vexor-elf-workshop/185d015b569068: started -&gt; stopped</pre>
-<h2>Alerts</h2><ul><li><b>2026-12-27T10:52:33Z</b> vexor-elf-workshop/185d015b569068: started -&gt; stopped</li><li><b>2026-12-27T10:52:16Z</b> elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 128s, saves $2.74/month</li><li><b>2026-12-27T10:51:43Z</b> elf connector-refused-write (HTTP 403): vexor-elf-workshop/185d015b569068 idle 94s, saves $2.74/month</li><li><b>2026-12-27T10:51:36Z</b> elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 88s, saves $2.74/month</li><li><b>2026-12-27T10:51:36Z</b> vexor-elf-workshop/185d015b569068: stopped -&gt; started</li></ul>
+Fleet run-rate: $2.97/month (Fly.io pricing docs, checked 2026-12-27; excludes egress/snapshots).
+Traffic vexor-elf-workshop: external requests 2 total, delta since last patrol 0, elf probes 4, probe HTTP 200 in 756ms.
+Elf suggests: vexor-elf-workshop/8e37e7a74e5778 stopped still costs $0.04/month rootfs (app volumes add $0.15/month); destroying it saves that, waking it costs $3.69/month; vexor-elf-workshop/185d015b569068 (shared-cpu-1x/256MB, sin) runs at $2.78/month; auto-stop when idle drops it to $0.04/month (rootfs only) — saves $2.74/month if it idles
+Idle: vexor-elf-workshop/185d015b569068 started, external traffic delta 0 (traffic known: True), no state change for 178s (threshold 900s); stopping saves $2.74/month.
+Action: elf would-stop (dry-run) vexor-elf-workshop/185d015b569068 (mode dry-run, allowlist [&#x27;vexor-elf-workshop&#x27;]).
+Alert: elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 178s, saves $2.74/month</pre>
+<h2>Alerts</h2><ul><li><b>2026-12-27T11:03:13Z</b> elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 178s, saves $2.74/month</li><li><b>2026-12-27T11:02:33Z</b> elf would-stop (dry-run): vexor-elf-workshop/185d015b569068</li><li><b>2026-12-27T10:52:33Z</b> vexor-elf-workshop/185d015b569068: started -&gt; stopped</li><li><b>2026-12-27T10:52:16Z</b> elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 128s, saves $2.74/month</li><li><b>2026-12-27T10:51:43Z</b> elf connector-refused-write (HTTP 403): vexor-elf-workshop/185d015b569068 idle 94s, saves $2.74/month</li><li><b>2026-12-27T10:51:36Z</b> elf would-stop (dry-run): vexor-elf-workshop/185d015b569068 idle 88s, saves $2.74/month</li><li><b>2026-12-27T10:51:36Z</b> vexor-elf-workshop/185d015b569068: stopped -&gt; started</li></ul>
 <h2>Idle action (mode dry-run, allowlist [&#x27;vexor-elf-workshop&#x27;])</h2>
-<ul><li>No idle action this patrol.</li></ul>
-<h2>Fleet — run-rate $0.23/month</h2>
+<ul><li>elf would-stop (dry-run) vexor-elf-workshop/185d015b569068 — idle 178s, saves $2.74/month</li></ul>
+<h2>Fleet — run-rate $2.97/month</h2>
 <p class=src>Fly.io pricing docs, checked 2026-12-27; excludes egress/snapshots.</p>
-<div class=tbl><table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Size &amp; cost</th></tr><tr><td>vexor-elf-workshop</td><td>8e37e7a74e5778</td><td>stopped</td><td>iad</td><td>shared-cpu-1x/512MB<br>$0.04/mo now · $3.69/mo started</td></tr><tr><td>vexor-elf-workshop</td><td>185d015b569068</td><td>stopped</td><td>sin</td><td>shared-cpu-1x/256MB<br>$0.04/mo now · $2.78/mo started</td></tr></table></div>
+<div class=tbl><table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Size &amp; cost</th></tr><tr><td>vexor-elf-workshop</td><td>8e37e7a74e5778</td><td>stopped</td><td>iad</td><td>shared-cpu-1x/512MB<br>$0.04/mo now · $3.69/mo started</td></tr><tr><td>vexor-elf-workshop</td><td>185d015b569068</td><td>started</td><td>sin</td><td>shared-cpu-1x/256MB<br>$2.78/mo now · $2.78/mo started</td></tr></table></div>
 <h2>Since last patrol</h2><ul><li>No changes.</li></ul>
 <div class=zig></div>
 <p>Token stays in the Sprites connector. This elf never sees it. Stopping is allowlist-only, dry-run by default, and journaled.</p>
