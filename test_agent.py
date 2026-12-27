@@ -401,7 +401,7 @@ assert "/assets/elf.css" in agent.GET_ROUTES and "/status" in agent.GET_ROUTES
 assert "tabular-nums" in agent.ELF_CSS and "body.dash" in agent.ELF_CSS
 assert "addEventListener" in agent.TRY_JS and "data-url" in agent.TRY_JS
 st12 = agent.status_summary(second)
-assert st12["round"] == 13 and st12["apps"] >= 1 and "run_rate_month" in st12
+assert st12["round"] == 14 and st12["apps"] >= 1 and "run_rate_month" in st12
 _srv2 = _Srv(("127.0.0.1", 0), agent.Handler)
 _port = _srv2.server_address[1]
 _th.Thread(target=_srv2.serve_forever, daemon=True).start()
@@ -457,3 +457,41 @@ with _tf.TemporaryDirectory() as _td:
     finally:
         agent.JOURNAL, agent.ARCHIVE, agent.STATE_DIR = _old_j, _old_a, _old_s
 print("ROUND13 TESTS PASS", len(agent.GET_ROUTES))
+
+# Round 14: hash-chain journal, doctor, share card
+with _tf.TemporaryDirectory() as _td:
+    _old = (agent.JOURNAL, agent.ARCHIVE, agent.STATE_DIR)
+    agent.STATE_DIR = pathlib.Path(_td)
+    agent.JOURNAL = agent.STATE_DIR / "journal.jsonl"
+    agent.ARCHIVE = agent.STATE_DIR / "archive.json"
+    try:
+        agent.JOURNAL.write_text(_json.dumps(
+            {"at": "2026-12-27T00:00:00Z", "changes": ["legacy"]}) + "\n")
+        r1 = agent.append_journal({"at": "2026-12-27T00:15:00Z",
+                                   "changes": ["a"]})
+        r2 = agent.append_journal({"at": "2026-12-27T00:30:00Z",
+                                   "changes": ["b"]})
+        assert r2["prev_hash"] == r1["hash"] and r2["seq"] == r1["seq"] + 1
+        ver = agent.verify_journal()
+        assert ver["ok"] and ver["hashed"] == 2 and ver["legacy_unhashed"] == 1, ver
+        # Tamper: edit a hashed record, chain must break.
+        lines = agent.JOURNAL.read_text().strip().splitlines()
+        bad = _json.loads(lines[1]); bad["changes"] = ["forged"]
+        lines[1] = _json.dumps(bad)
+        agent.JOURNAL.write_text("\n".join(lines) + "\n")
+        ver2 = agent.verify_journal()
+        assert not ver2["ok"] and ver2["failures"], ver2
+    finally:
+        agent.JOURNAL, agent.ARCHIVE, agent.STATE_DIR = _old
+doc14 = agent.doctor_checks(second)
+assert doc14["overall"] in ("pass", "warn", "fail") and len(doc14["checks"]) >= 8
+assert all(c["status"] in ("pass", "warn", "fail") for c in doc14["checks"])
+card14 = agent.share_card_svg(second).decode()
+assert card14.startswith("<svg") and "North Pole Ops Elf" in card14
+assert "/month" in card14 and "unsafe" not in card14
+spec14 = agent.openapi_spec()
+assert set(spec14["paths"]) == agent.GET_ROUTES
+assert {"/doctor", "/api/doctor", "/verify", "/api/verify",
+        "/card.svg"} <= agent.GET_ROUTES
+assert all(r in agent.ROUTE_DOCS for r in agent.GET_ROUTES)
+print("ROUND14 TESTS PASS", len(agent.GET_ROUTES))

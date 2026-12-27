@@ -390,3 +390,20 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
 - **Measured coverage:** `/api/status` reports journal coverage of
   the observed window (patrols, gaps, uncovered seconds, percent) —
   gap time while the Sprite slept counts against it, out loud.
+
+## Round 14 — hash-chain journal, doctor, share card (2026-12-27)
+
+- **Tamper-evident journal:** every new patrol record carries a
+  sequence number and a SHA-256 hash chained to the previous record.
+  `/verify` + `/api/verify` recompute the chain over the raw journal
+  file; editing a hashed patrol after the fact breaks its hash, and
+  pre-round-14 lines are counted as legacy, not silently trusted.
+- **Elf doctor:** `/doctor` + `/api/doctor` run read-only
+  self-diagnosis — connector source, patrol freshness, failures,
+  journal coverage and integrity, policy allowlist narrowing, budget
+  level, state disk, route table, anomalies — each pass/warn/fail
+  with the measured value. Warn is honest, not broken.
+- **Dynamic share card:** `/card.svg` is a 1200x630 sweater card
+  generated from the live patrol numbers (peak, now, realized
+  saving, coverage, fleet size), so the X post preview shows the
+  same figures as the dashboard, nothing baked in.
