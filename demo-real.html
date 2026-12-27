@@ -9,13 +9,19 @@ td,th{border-bottom:2px dotted #b91c1c;padding:.45rem;text-align:left}
 pre{white-space:pre-wrap;background:#14532d;color:#fff8e7;padding:1rem;border-radius:10px}
 </style></head><body><div class=card>
 <h1>🎄 North Pole Ops Elf 🧦</h1>
-<p class=src>Personal agent living on a Fly.io Sprite · source: Sprites connector -> Machines API · 2026-12-27T10:16:17Z</p>
-<pre>North Pole Ops Elf brief — 2026-12-27T10:19:13Z (source: Sprites connector -&gt; Machines API)
-Fleet: 1 app(s), 1 machine(s), 1 started.
+<p class=src>Personal agent living on a Fly.io Sprite · source: Sprites connector -> Machines API · 2026-12-27T10:40:54Z</p>
+<pre>North Pole Ops Elf brief — 2026-12-27T10:40:58Z (source: Sprites connector -&gt; Machines API)
+Fleet: 1 app(s), 2 machine(s), 1 started.
 Needs you: nothing stuck. Cocoa earned.
-Since last patrol: new machine vexor-elf-workshop/185d015b569068 appeared as started; machine vexor-elf-workshop/080d756c2dd638 vanished (was stopped)
-Elf suggests: nothing to fix. Let the elf patrol again later.</pre>
-<h2>Fleet</h2><table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Image</th></tr><tr><td>vexor-elf-workshop</td><td>185d015b569068</td><td>started</td><td>sin</td><td>docker-hub-mirror.fly.io/library/nginx:alpine@sha256:fce2b71d84902b403d4049ba71a7d04131a6f22e9d3229bca6bbd9e9bb367b3e</td></tr></table>
-<h2>Since last patrol</h2><ul><li>new machine vexor-elf-workshop/185d015b569068 appeared as started</li><li>machine vexor-elf-workshop/080d756c2dd638 vanished (was stopped)</li></ul>
+Since last patrol: no changes.
+Cost vexor-elf-workshop/8e37e7a74e5778: shared-cpu-1x/512MB in iad, stopped = $0.04/month; started would be $3.69/month.
+Cost vexor-elf-workshop/185d015b569068: shared-cpu-1x/256MB in sin, started = $2.78/month; started would be $2.78/month.
+Cost vexor-elf-workshop/volumes: volume in -, 1GB = $0.15/month; started would be $0.15/month.
+Fleet run-rate: $2.97/month (Fly.io pricing docs, checked 2026-12-27; excludes egress/snapshots).
+Elf suggests: vexor-elf-workshop/8e37e7a74e5778 stopped still costs $0.04/month rootfs + $0.15/month volumes; destroying it saves that, waking it costs $3.69/month; vexor-elf-workshop/185d015b569068 (shared-cpu-1x/256MB, sin) runs at $2.78/month; auto-stop when idle drops it to $0.04/month (rootfs only) — saves $2.74/month if it idles</pre>
+<h2>Fleet — run-rate $2.97/month</h2>
+<p class=src>Fly.io pricing docs, checked 2026-12-27; excludes egress/snapshots.</p>
+<table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Size &amp; cost</th></tr><tr><td>vexor-elf-workshop</td><td>8e37e7a74e5778</td><td>stopped</td><td>iad</td><td>shared-cpu-1x/512MB<br>$0.04/mo now · $3.69/mo started</td></tr><tr><td>vexor-elf-workshop</td><td>185d015b569068</td><td>started</td><td>sin</td><td>shared-cpu-1x/256MB<br>$2.78/mo now · $2.78/mo started</td></tr></table>
+<h2>Since last patrol</h2><ul><li>No changes.</li></ul>
 <p>Token stays in the Sprites connector. This elf never sees it.</p>
 </div></body></html>

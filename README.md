@@ -12,6 +12,12 @@ fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
 - Journals every patrol to the Sprite's persistent disk
   (`state/journal.jsonl`) and diffs against the previous snapshot:
   machines that appeared, vanished, or changed state.
+- Prices every machine from Fly.io's published list prices (docs
+  checked 2026-12-27): size, region factor, state, rootfs rent while
+  stopped, volume rent even while stopped. The brief gives a fleet
+  run-rate in $/month and savings with numbers — e.g. auto-stop on the
+  Singapore example machine saves $2.74/month if it idles. Excludes
+  egress/snapshots; unknown-region estimates are labelled floors.
 - Serves a gloriously tacky sweater dashboard (`/`) and JSON endpoints:
   - `GET /api/brief` — latest patrol: fleet, changes, and a
     plain-language brief (fleet size, what's stuck, what changed since
@@ -36,15 +42,15 @@ fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
   Inside the Sprite, `sprite-env connectors find api.machines.dev`
   returns `match: connected`, and `python3 agent.py once` prints a
   brief with source `Sprites connector -> Machines API`.
-- **Real fleet verified 2026-12-27:** a minimal example app
-  (`vexor-elf-workshop`, one shared-cpu-1x/256MB nginx machine in
-  `sin`, auto-stop) was created so the elf could patrol a real
-  machine: brief reported `Fleet: 1 app(s), 1 machine(s), 1 started`,
-  journaled `stopped -> started` and later `started -> stopped`
-  when the example machine was stopped again to save credit.
-  `demo-real.png` / `demo-real.mp4` (TTS narration, labelled in the
-  video) show that real fleet; `demo-dashboard.png` / `demo.mp4`
-  show labelled sample data.
+- **Real fleet verified 2026-12-27:** example app
+  `vexor-elf-workshop` now holds two real machines — shared-cpu-1x/
+  256MB in `sin` and shared-cpu-1x/512MB in `iad` (auto-stop) — plus
+  a 1GB volume. Patrol brief with one started: fleet run-rate
+  **$2.97/month**; after stopping everything to save credit:
+  **$0.23/month** (rootfs + volume rent), journaled
+  `started -> stopped`. `demo-real.png` / `demo-real.mp4` (43s, TTS
+  narration labelled in the video) show that real fleet and its
+  prices; `demo-dashboard.png` / `demo.mp4` show labelled sample data.
 - No token, key, or state file is committed to this repo. The Machines
   API token lives only in the Sprites connector.
 

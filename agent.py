@@ -42,13 +42,84 @@ POLL_SECONDS = int(os.environ.get("ELF_POLL_SECONDS", "900"))
 PORT = int(os.environ.get("PORT", "8080"))
 
 DEMO_APPS = [
-    {"name": "hackmas", "status": "running", "machines": [
+    {"name": "hackmas", "status": "running", "volumes": [], "machines": [
         {"id": "demo-elf-1", "state": "started", "region": "iad",
-         "image": "sprites/hackmas", "updated_at": "2026-12-27T01:00:00Z"}]},
-    {"name": "old-toy-workshop", "status": "suspended", "machines": [
+         "image": "sprites/hackmas", "updated_at": "2026-12-27T01:00:00Z",
+         "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256},
+         "rootfs_gb": 0.3}]},
+    {"name": "old-toy-workshop", "status": "suspended",
+     "volumes": [{"id": "demo-vol-1", "name": "toys", "size_gb": 10,
+                  "region": "sin", "attached_machine_id": "demo-toy-1"}],
+     "machines": [
         {"id": "demo-toy-1", "state": "stopped", "region": "sin",
-         "image": "workshop/v2", "updated_at": "2026-12-20T09:30:00Z"}]},
+         "image": "workshop/v2", "updated_at": "2026-12-20T09:30:00Z",
+         "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 512},
+         "rootfs_gb": 0.8}]},
 ]
+
+# Fly.io list prices, checked 2026-12-27 at https://docs.fly.io/about/pricing
+# Base machine prices are iad/ewr (lowest-priced regions), 30-day month,
+# billed per second while started. Extra RAM $6.00/GB/month beyond the
+# preset. Stopped/suspended: $0.15/GB/month of rootfs. Volume:
+# $0.15/GB/month provisioned, billed even while stopped/detached.
+# Region factors derived from the docs' own worked example
+# (shared-cpu-1x 1GB: iad $6.70, fra $7.73, sin $8.50). Regions not in
+# the table use factor 1.0, so their estimate is a floor, labelled so.
+PRICE_SOURCE = "Fly.io pricing docs, checked 2026-12-27"
+REGION_FACTOR = {"iad": 1.0, "ewr": 1.0, "fra": 7.73 / 6.70, "sin": 8.50 / 6.70}
+SHARED_CPU_MONTH = 2.19        # shared-cpu-1x, 256MB included
+PERF_CPU_MONTH = 33.00         # performance-1x, 2GB included
+EXTRA_RAM_GB_MONTH = 6.00
+STOPPED_ROOTFS_GB_MONTH = 0.15
+VOLUME_GB_MONTH = 0.15
+
+
+def machine_cost(m: dict) -> dict:
+    """Monthly run-rate estimate for one machine in its current state."""
+    guest = m.get("guest") or {}
+    kind = guest.get("cpu_kind", "shared")
+    cpus = max(1, int(guest.get("cpus", 1)))
+    mem_gb = max(0.25, int(guest.get("memory_mb", 256)) / 1024)
+    included_gb = cpus * (2.0 if kind == "performance" else 0.25)
+    base = cpus * (PERF_CPU_MONTH if kind == "performance" else SHARED_CPU_MONTH)
+    started = (base + max(0.0, mem_gb - included_gb) * EXTRA_RAM_GB_MONTH)
+    factor = REGION_FACTOR.get(m.get("region", ""), 1.0)
+    started *= factor
+    rootfs_gb = m.get("rootfs_gb")
+    stopped = (rootfs_gb * STOPPED_ROOTFS_GB_MONTH) if rootfs_gb else None
+    current = started if m.get("state") == "started" else stopped
+    return {"started_month": round(started, 2),
+            "stopped_month": round(stopped, 2) if stopped is not None else None,
+            "current_month": round(current, 2) if current is not None else None,
+            "region_factor_known": m.get("region", "") in REGION_FACTOR,
+            "size": f"{kind}-cpu-{cpus}x/{int(mem_gb * 1024)}MB"}
+
+
+def fleet_costs(fleet: list[dict]) -> dict:
+    per_machine, total, unknown = [], 0.0, 0
+    for a in fleet:
+        vol_month = sum(v.get("size_gb", 0) for v in a.get("volumes", [])) \
+            * VOLUME_GB_MONTH
+        for m in a["machines"]:
+            c = machine_cost(m)
+            c.update(app=a["name"], id=m["id"], state=m["state"],
+                     region=m.get("region", "?"))
+            per_machine.append(c)
+            if c["current_month"] is None:
+                unknown += 1
+            else:
+                total += c["current_month"]
+        if vol_month:
+            total += vol_month
+            per_machine.append({"app": a["name"], "id": "volumes",
+                                "state": f"{sum(v.get('size_gb',0) for v in a.get('volumes',[]))}GB",
+                                "region": "-", "size": "volume",
+                                "started_month": round(vol_month, 2),
+                                "stopped_month": round(vol_month, 2),
+                                "current_month": round(vol_month, 2),
+                                "region_factor_known": True})
+    return {"per_machine": per_machine, "total_month": round(total, 2),
+            "unknown_rootfs": unknown, "source": PRICE_SOURCE}
 
 
 def now_iso() -> str:
@@ -90,14 +161,35 @@ def fetch_fleet(gateway: str) -> list[dict]:
             machines = api_get(gateway, f"/v1/apps/{name}/machines")
         except Exception as exc:  # one broken app must not kill the patrol
             machines = [{"id": "?", "state": f"unreadable ({exc.__class__.__name__})"}]
+        try:
+            vols = api_get(gateway, f"/v1/apps/{name}/volumes")
+            volumes = [{
+                "id": v.get("id", "?"), "name": v.get("name", "?"),
+                "size_gb": v.get("size_gb", 0), "region": v.get("region", "?"),
+                "attached_machine_id": v.get("attached_machine_id"),
+            } for v in (vols if isinstance(vols, list) else [])]
+        except Exception:
+            volumes = []
+
+        def rootfs_gb(m):
+            for ev in m.get("events") or []:
+                usage = ((ev.get("request") or {}).get("rootfs_usage") or {})
+                total = int(usage.get("image_bytes") or 0) + int(usage.get("overlay_bytes") or 0)
+                if total:
+                    return round(total / 1e9, 3)
+            return None
+
         fleet.append({
             "name": name,
             "status": app.get("status", "unknown"),
+            "volumes": volumes,
             "machines": [{
                 "id": m.get("id", "?"), "state": m.get("state", "unknown"),
                 "region": m.get("region", "?"),
                 "image": (m.get("config") or {}).get("image", m.get("image", "?")),
                 "updated_at": m.get("updated_at", ""),
+                "guest": (m.get("config") or {}).get("guest") or {},
+                "rootfs_gb": rootfs_gb(m),
             } for m in (machines if isinstance(machines, list) else [])],
         })
     return fleet
@@ -126,22 +218,42 @@ def diff_fleet(old: list[dict], new: list[dict]) -> list[str]:
     return changes
 
 
+def state_age(m: dict) -> str:
+    try:
+        then = datetime.strptime(m["updated_at"][:19], "%Y-%m-%dT%H:%M:%S")
+        days = (datetime.now(timezone.utc).replace(tzinfo=None) - then).days
+        return f" for {days}d" if days >= 1 else ""
+    except Exception:
+        return ""
+
+
 def recommendations(fleet: list[dict]) -> list[str]:
     recs = []
     for a in fleet:
+        vol_month = sum(v.get("size_gb", 0) for v in a.get("volumes", [])) \
+            * VOLUME_GB_MONTH
         for m in a["machines"]:
+            c = machine_cost(m)
             if m["state"] not in ("started", "stopped"):
                 recs.append(f"check {a['name']}/{m['id']}: stuck in '{m['state']}' — "
                             "open the Fly dashboard logs before it pages you at 3am")
-            elif m["state"] == "stopped" and a.get("status") == "suspended":
-                recs.append(f"{a['name']}/{m['id']} is stopped in a suspended app — "
-                            "if you forgot it, destroying it stops the volume bill; "
-                            "if not, wake it deliberately")
-    started = [f"{a['name']}/{m['id']}" for a in fleet for m in a["machines"]
-               if m["state"] == "started"]
-    if len(started) > 3:
-        recs.append(f"{len(started)} machines started — confirm each still earns "
-                    "its keep; idle machines are the quietest line on the bill")
+            elif m["state"] == "started":
+                if c["stopped_month"] is not None:
+                    save = round(c["started_month"] - c["stopped_month"], 2)
+                    recs.append(
+                        f"{a['name']}/{m['id']} ({c['size']}, {m.get('region')}) "
+                        f"runs at ${c['started_month']:.2f}/month; auto-stop when "
+                        f"idle drops it to ${c['stopped_month']:.2f}/month "
+                        f"(rootfs only) — saves ${save:.2f}/month if it idles")
+            elif m["state"] == "stopped":
+                keep = c["stopped_month"]
+                keep_txt = f"${keep:.2f}/month rootfs" if keep is not None \
+                    else "rootfs rent (size unknown)"
+                extra = f" (app volumes add ${vol_month:.2f}/month)" if vol_month else ""
+                recs.append(
+                    f"{a['name']}/{m['id']} stopped{state_age(m)} still costs "
+                    f"{keep_txt}{extra}; destroying it saves that, waking it "
+                    f"costs ${c['started_month']:.2f}/month")
     return recs or ["nothing to fix. Let the elf patrol again later."]
 
 
@@ -158,6 +270,17 @@ def brief(fleet: list[dict], changes: list[str], source: str) -> str:
              if m["state"] not in ("started", "stopped")]
     lines.append("Needs you: " + ("; ".join(stuck) if stuck else "nothing stuck. Cocoa earned."))
     lines.append("Since last patrol: " + ("; ".join(changes) if changes else "no changes."))
+    costs = fleet_costs(fleet)
+    for c in costs["per_machine"]:
+        cur = f"${c['current_month']:.2f}/month" if c["current_month"] is not None \
+            else "rootfs rent (size unknown)"
+        floor = "" if c["region_factor_known"] else " (floor estimate, region rate unknown)"
+        lines.append(f"Cost {c['app']}/{c['id']}: {c['size']} in {c['region']}, "
+                     f"{c['state']} = {cur}; started would be "
+                     f"${c['started_month']:.2f}/month{floor}.")
+    if fleet:
+        lines.append(f"Fleet run-rate: ${costs['total_month']:.2f}/month "
+                     f"({PRICE_SOURCE}; excludes egress/snapshots).")
     lines.append("Elf suggests: " + "; ".join(recommendations(fleet)))
     return "\n".join(lines)
 
@@ -177,15 +300,21 @@ def patrol(force_demo: bool = False) -> dict:
         fh.write(json.dumps(record) + "\n")
     SNAPSHOT.write_text(json.dumps(record, indent=2))
     record["brief"] = brief(fleet, changes, source)
+    record["costs"] = fleet_costs(fleet)
     return record
 
 
 def dashboard(record: dict) -> str:
+    def cost_cell(m):
+        c = machine_cost(m)
+        cur = f"${c['current_month']:.2f}/mo" if c["current_month"] is not None else "rootfs rent"
+        return f"{c['size']}<br>{cur} now · ${c['started_month']:.2f}/mo started"
     rows = "".join(
         f"<tr><td>{html.escape(str(a['name']))}</td><td>{html.escape(str(m['id']))}</td><td>{html.escape(str(m['state']))}</td>"
-        f"<td>{html.escape(str(m['region']))}</td><td>{html.escape(str(m['image']))}</td></tr>"
+        f"<td>{html.escape(str(m['region']))}</td><td>{cost_cell(m)}</td></tr>"
         for a in record["fleet"] for m in a["machines"]) or \
         "<tr><td colspan=5>No machines yet.</td></tr>"
+    costs = fleet_costs(record["fleet"])
     changes = "".join(f"<li>{html.escape(c)}</li>" for c in record["changes"]) or "<li>No changes.</li>"
     return f"""<!doctype html><html><head><meta charset=utf-8>
 <title>North Pole Ops Elf</title><style>
@@ -200,7 +329,9 @@ pre{{white-space:pre-wrap;background:#14532d;color:#fff8e7;padding:1rem;border-r
 <h1>🎄 North Pole Ops Elf 🧦</h1>
 <p class=src>Personal agent living on a Fly.io Sprite · source: {record['source']} · {record['at']}</p>
 <pre>{html.escape(record['brief'])}</pre>
-<h2>Fleet</h2><table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Image</th></tr>{rows}</table>
+<h2>Fleet — run-rate ${costs['total_month']:.2f}/month</h2>
+<p class=src>{PRICE_SOURCE}; excludes egress/snapshots.</p>
+<table><tr><th>App</th><th>Machine</th><th>State</th><th>Region</th><th>Size &amp; cost</th></tr>{rows}</table>
 <h2>Since last patrol</h2><ul>{changes}</ul>
 <p>Token stays in the Sprites connector. This elf never sees it.</p>
 </div></body></html>"""
@@ -246,7 +377,8 @@ class Handler(BaseHTTPRequestHandler):
                                              record.get("source", "?")))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {k: record[k] for k in ("at", "source", "fleet", "changes", "brief")},
+                {**{k: record[k] for k in ("at", "source", "fleet", "changes", "brief")},
+                 "costs": fleet_costs(record.get("fleet", []))},
                 indent=2).encode(), "application/json"
         elif self.path.startswith("/api/history"):
             try:
