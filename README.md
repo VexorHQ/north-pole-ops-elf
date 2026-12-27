@@ -112,3 +112,21 @@ serve`. The connector (Machines API, read-only, name prefix `hackmas`)
 must grant this Sprite access in its policy. State (`state/`) belongs
 on the Sprite's persistent disk so the journal survives restarts; it
 is gitignored and never committed.
+
+## Round 4 — significant jump (2026-12-27)
+
+- **Real-traffic idle:** the elf reads each allowlisted app's own request
+  counter (`GET /count` -> `{"external": n, "elf_probe": n}`) and probes
+  `/` with its own User-Agent, so external traffic is measured separately
+  from elf probes. A machine with external traffic since the last patrol
+  is never idle, however old its state is. No counter -> traffic unknown,
+  idle falls back to state age and says so.
+- **Alerts leave the dashboard:** Atom feed at `/api/alerts.xml`
+  (subscribable), optional `ELF_ALERT_WEBHOOK` POST per fresh alert,
+  dedupe unchanged, no secrets in the feed.
+- **Scheduled operator:** `elf-operator.py --armed` runs on a 15-minute
+  runtime cron (`hackmas-elf-operator`), allowlist-only stop, silent
+  unless it stops something or fails. Disable/remove that cron to stop it.
+- **Cost history + rightsizing:** `/api/costs` daily run-rate from the
+  journal, `/history` page for judges, and rightsizing suggestions with
+  dollar savings (e.g. 512MB -> 256MB).

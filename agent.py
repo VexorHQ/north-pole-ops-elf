@@ -50,6 +50,13 @@ ALLOW_APPS = {a.strip() for a in os.environ.get(
 IDLE_SECONDS = int(os.environ.get("ELF_IDLE_SECONDS", "900"))
 ACTION_MODE = os.environ.get("ELF_ACTION_MODE", "dry-run")  # dry-run|armed
 ALERTS = STATE_DIR / "alerts.jsonl"
+# Round 4: real-traffic idle. The elf reads each allowlisted app's own
+# request counter (GET /count -> {"external": n, "elf_probe": n}) and
+# probes "/" with its own User-Agent, so external traffic is measured
+# separately from the elf's probes. No counter -> traffic unknown, and
+# idle falls back to state-change age, labelled as such.
+ALERT_WEBHOOK = os.environ.get("ELF_ALERT_WEBHOOK", "")
+TRAFFIC = STATE_DIR / "traffic.jsonl"
 
 DEMO_APPS = [
     {"name": "hackmas", "status": "running", "volumes": [], "machines": [
@@ -96,7 +103,7 @@ def machine_cost(m: dict) -> dict:
     factor = REGION_FACTOR.get(m.get("region", ""), 1.0)
     started *= factor
     rootfs_gb = m.get("rootfs_gb")
-    stopped = (rootfs_gb * STOPPED_ROOTFS_GB_MONTH) if rootfs_gb else None
+    stopped = ((rootfs_gb or 0.3) * STOPPED_ROOTFS_GB_MONTH)  # 0.3GB floor estimate when rootfs unreported
     current = started if m.get("state") == "started" else stopped
     return {"started_month": round(started, 2),
             "stopped_month": round(stopped, 2) if stopped is not None else None,
@@ -257,6 +264,16 @@ def recommendations(fleet: list[dict]) -> list[str]:
                 recs.append(f"check {a['name']}/{m['id']}: stuck in '{m['state']}' — "
                             "open the Fly dashboard logs before it pages you at 3am")
             elif m["state"] == "started":
+                mem = int((m.get("guest") or {}).get("memory_mb", 256))
+                if mem > 256:
+                    smaller = dict(m, guest={**(m.get("guest") or {}),
+                                             "memory_mb": 256})
+                    save_r = round(c["started_month"]
+                                   - machine_cost(smaller)["started_month"], 2)
+                    if save_r > 0:
+                        recs.append(
+                            f"rightsize {a['name']}/{m['id']}: {mem}MB -> 256MB "
+                            f"saves ${save_r:.2f}/month if it fits")
                 if c["stopped_month"] is not None:
                     save = round(c["started_month"] - c["stopped_month"], 2)
                     recs.append(
@@ -276,7 +293,49 @@ def recommendations(fleet: list[dict]) -> list[str]:
     return recs or ["nothing to fix. Let the elf patrol again later."]
 
 
-def idle_candidates(fleet: list[dict], now: datetime | None = None) -> list[dict]:
+def probe_traffic(fleet: list[dict], previous: dict) -> dict:
+    """Real traffic per allowlisted started app, from its /count endpoint."""
+    out = {}
+    prev = (previous or {}).get("traffic", {})
+    for a in fleet:
+        if a["name"] not in ALLOW_APPS:
+            continue
+        if not any(m["state"] == "started" for m in a["machines"]):
+            continue
+        base = os.environ.get("ELF_PROBE_BASE_" + a["name"].upper().replace("-", "_"),
+                              f"https://{a['name']}.fly.dev")
+        rec = {"app": a["name"], "url": base, "ok": False}
+        try:
+            req = urllib.request.Request(base + "/count",
+                                         headers={"User-Agent": "NorthPoleOpsElf/4"})
+            t0 = time.time()
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            rec.update(ok=True, external=int(data.get("external", 0)),
+                       elf_probe=int(data.get("elf_probe", 0)),
+                       latency_ms=int((time.time() - t0) * 1000))
+            old = prev.get(a["name"], {})
+            if old.get("ok") and rec["external"] >= old.get("external", 0):
+                rec["external_delta"] = rec["external"] - old["external"]
+            else:
+                rec["external_delta"] = None  # first read or counter reset
+            # one elf probe so serving is proven separately from traffic
+            req2 = urllib.request.Request(base + "/",
+                                          headers={"User-Agent": "NorthPoleOpsElf/4"})
+            with urllib.request.urlopen(req2, timeout=15) as resp:
+                rec["probe_status"] = resp.status
+        except Exception as exc:
+            rec["error"] = exc.__class__.__name__
+        out[a["name"]] = rec
+    if out:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with TRAFFIC.open("a") as fh:
+            fh.write(json.dumps({"at": now_iso(), "traffic": out}) + "\n")
+    return out
+
+
+def idle_candidates(fleet: list[dict], now: datetime | None = None,
+                    traffic: dict | None = None) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     out = []
     for a in fleet:
@@ -292,6 +351,10 @@ def idle_candidates(fleet: list[dict], now: datetime | None = None) -> list[dict
                 idle_s = (now - then).total_seconds()
             except Exception:
                 continue
+            tr = (traffic or {}).get(a["name"], {})
+            delta = tr.get("external_delta")
+            if delta:  # real external traffic since last patrol: not idle
+                continue
             if idle_s >= IDLE_SECONDS:
                 c = machine_cost(m)
                 save = None
@@ -301,7 +364,9 @@ def idle_candidates(fleet: list[dict], now: datetime | None = None) -> list[dict
                             "idle_seconds": int(idle_s),
                             "started_month": c["started_month"],
                             "stopped_month": c["stopped_month"],
-                            "saves_month": save})
+                            "saves_month": save,
+                            "external_delta": delta,
+                            "traffic_known": bool(tr.get("ok"))})
     return out
 
 
@@ -323,6 +388,17 @@ def make_alerts(changes: list[str], actions: list[dict]) -> list[dict]:
     except Exception:
         last = []
     fresh = [a for a in alerts if a["text"] not in last]
+    if fresh and ALERT_WEBHOOK:
+        for a in fresh:
+            try:
+                req = urllib.request.Request(
+                    ALERT_WEBHOOK, data=json.dumps(a).encode(), method="POST",
+                    headers={"Content-Type": "application/json",
+                             "User-Agent": "NorthPoleOpsElf/4"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    a["webhook_status"] = resp.status
+            except Exception as exc:
+                a["webhook_status"] = exc.__class__.__name__
     if fresh:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         with ALERTS.open("a") as fh:
@@ -357,6 +433,7 @@ def stop_machine(gateway: str | None, app: str, mid: str) -> dict:
 
 
 def brief(fleet: list[dict], changes: list[str], source: str,
+          traffic: dict | None = None,
           idle: list[dict] | None = None,
           actions: list[dict] | None = None,
           alerts: list[dict] | None = None) -> str:
@@ -383,11 +460,22 @@ def brief(fleet: list[dict], changes: list[str], source: str,
     if fleet:
         lines.append(f"Fleet run-rate: ${costs['total_month']:.2f}/month "
                      f"({PRICE_SOURCE}; excludes egress/snapshots).")
+    for name, tr in (traffic or {}).items():
+        if tr.get("ok"):
+            lines.append(
+                f"Traffic {name}: external requests {tr['external']} total, "
+                f"delta since last patrol {tr.get('external_delta')}, "
+                f"elf probes {tr['elf_probe']}, probe HTTP "
+                f"{tr.get('probe_status')} in {tr.get('latency_ms')}ms.")
+        else:
+            lines.append(f"Traffic {name}: counter unreachable "
+                         f"({tr.get('error')}); idle uses state age only.")
     lines.append("Elf suggests: " + "; ".join(recommendations(fleet)))
     for x in idle or []:
         lines.append(
-            f"Idle: {x['app']}/{x['id']} started with no state change "
-            f"observed for {x['idle_seconds']}s (threshold {IDLE_SECONDS}s); "
+            f"Idle: {x['app']}/{x['id']} started, external traffic delta "
+            f"{x.get('external_delta')} (traffic known: {x.get('traffic_known')}), "
+            f"no state change for {x['idle_seconds']}s (threshold {IDLE_SECONDS}s); "
             f"stopping saves ${x['saves_month']}/month.")
     for x in actions or []:
         lines.append(f"Action: elf {x['result']} {x['app']}/{x['id']} "
@@ -407,7 +495,8 @@ def patrol(force_demo: bool = False) -> dict:
     previous = load_snapshot()
     changes = diff_fleet(previous.get("fleet", []), fleet) if previous else \
         ["first patrol: baseline recorded"]
-    idle = idle_candidates(fleet) if gateway else []
+    traffic = probe_traffic(fleet, previous) if gateway else {}
+    idle = idle_candidates(fleet, traffic=traffic) if gateway else []
     actions = []
     for x in idle:
         if ACTION_MODE == "armed":
@@ -416,12 +505,12 @@ def patrol(force_demo: bool = False) -> dict:
             actions.append({**x, "result": "would-stop (dry-run)"})
     alerts = make_alerts(changes, actions)
     record = {"at": now_iso(), "source": source, "fleet": fleet,
-              "changes": changes, "idle": idle, "actions": actions,
+              "changes": changes, "idle": idle, "actions": actions, "traffic": traffic,
               "alerts": recent_alerts()}
     with JOURNAL.open("a") as fh:
         fh.write(json.dumps(record) + "\n")
     SNAPSHOT.write_text(json.dumps(record, indent=2))
-    record["brief"] = brief(fleet, changes, source, idle, actions, recent_alerts())
+    record["brief"] = brief(fleet, changes, source, traffic, idle, actions, recent_alerts())
     record["costs"] = fleet_costs(fleet)
     return record
 
@@ -510,6 +599,38 @@ li{{overflow-wrap:anywhere;margin:.25rem 0}}
 <p>Token stays in the Sprites connector. This elf never sees it. Stopping is allowlist-only, dry-run by default, and journaled.</p>
 </div></body></html>"""
 
+def cost_history() -> list[dict]:
+    """Daily run-rate from the journal: last patrol of each day."""
+    days = {}
+    try:
+        for line in JOURNAL.read_text().strip().splitlines():
+            r = json.loads(line)
+            if r.get("fleet") is not None:
+                days[r["at"][:10]] = {
+                    "day": r["at"][:10], "at": r["at"],
+                    "total_month": fleet_costs(r["fleet"])["total_month"],
+                    "apps": len(r["fleet"]),
+                    "machines": sum(len(a["machines"]) for a in r["fleet"])}
+    except Exception:
+        pass
+    return [days[d] for d in sorted(days)]
+
+
+def alerts_feed() -> bytes:
+    items = "".join(
+        f"<entry><title>{html.escape(a.get('text',''))}</title>"
+        f"<id>urn:elf-alert:{html.escape(a.get('at',''))}:{i}</id>"
+        f"<updated>{html.escape(a.get('at',''))}</updated>"
+        f"<summary>{html.escape(a.get('kind',''))}</summary></entry>"
+        for i, a in enumerate(recent_alerts(50)))
+    updated = recent_alerts(1)[0]["at"] if recent_alerts(1) else now_iso()
+    return (f'<?xml version="1.0" encoding="utf-8"?>'
+            f'<feed xmlns="http://www.w3.org/2005/Atom">'
+            f"<title>North Pole Ops Elf alerts</title>"
+            f"<id>urn:north-pole-ops-elf:alerts</id>"
+            f"<updated>{updated}</updated>{items}</feed>").encode()
+
+
 ELF_TOKEN = os.environ.get("ELF_TOKEN", "")
 
 
@@ -548,11 +669,12 @@ class Handler(BaseHTTPRequestHandler):
             record["brief"] = brief(record.get("fleet", []),
                                     record.get("changes", []),
                                     record.get("source", "?"),
+                                    record.get("traffic"),
                                     record.get("idle"), record.get("actions"),
                                     record.get("alerts"))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts")},
+                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts", "traffic")},
                  "costs": fleet_costs(record.get("fleet", []))},
                 indent=2).encode(), "application/json"
         elif self.path.startswith("/api/history"):
@@ -564,6 +686,33 @@ class Handler(BaseHTTPRequestHandler):
             body, ctype = json.dumps(
                 [{k: h.get(k) for k in ("at", "source", "changes")} for h in hist],
                 indent=2).encode(), "application/json"
+        elif self.path.startswith("/api/alerts.xml"):
+            body, ctype = alerts_feed(), "application/atom+xml; charset=utf-8"
+        elif self.path.startswith("/api/costs"):
+            body, ctype = json.dumps(
+                {"source": PRICE_SOURCE, "daily": cost_history()},
+                indent=2).encode(), "application/json"
+        elif self.path.startswith("/history"):
+            hist_rows = "".join(
+                f"<li><b>{html.escape(d['day'])}</b> run-rate "
+                f"${d['total_month']:.2f}/month · {d['apps']} app(s), "
+                f"{d['machines']} machine(s)</li>" for d in cost_history())
+            alert_rows = "".join(
+                f"<li><b>{html.escape(a.get('at',''))}</b> "
+                f"{html.escape(a.get('text',''))}</li>"
+                for a in recent_alerts(50))
+            body = (f"<!doctype html><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf history</title><body style='font-family:Georgia,serif;"
+                    f"background:#fff8e7;color:#33241a;padding:1rem;max-width:800px;margin:auto'>"
+                    f"<h1>North Pole Ops Elf — history</h1>"
+                    f"<p>Alerts feed: <a href='/api/alerts.xml'>/api/alerts.xml</a> · "
+                    f"Costs JSON: <a href='/api/costs'>/api/costs</a> · "
+                    f"<a href='/'>dashboard</a></p>"
+                    f"<h2>Daily cost run-rate</h2><ul>{hist_rows or '<li>no journal yet</li>'}</ul>"
+                    f"<h2>Alerts</h2><ul>{alert_rows or '<li>no alerts</li>'}</ul>"
+                    f"</body>").encode()
+            ctype = "text/html; charset=utf-8"
         elif self.path.startswith("/healthz"):
             body, ctype = b'{"ok": true}', "application/json"
         else:
