@@ -16,7 +16,7 @@ Modes:
 
 Connector discovery, in order:
   1. $GATEWAY_BASE_URL (full gateway base for the Machines API connector)
-  2. `sprite-env connectors find api.machines.dev --json` inside the Sprite
+  2. `sprite-env connectors find api.machines.dev` inside the Sprite (JSON out)
   3. demo data, clearly labelled, so the dashboard never lies about source
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -60,7 +61,7 @@ def discover_gateway() -> str | None:
         return env
     try:
         out = subprocess.run(
-            ["sprite-env", "connectors", "find", "api.machines.dev", "--json"],
+            ["sprite-env", "connectors", "find", "api.machines.dev"],
             capture_output=True, text=True, timeout=20)
         data = json.loads(out.stdout or "{}")
         if data.get("match") == "connected":
@@ -149,6 +150,9 @@ def brief(fleet: list[dict], changes: list[str], source: str) -> str:
     total = sum(len(a["machines"]) for a in fleet)
     running = sum(1 for a in fleet for m in a["machines"] if m["state"] == "started")
     lines.append(f"Fleet: {len(fleet)} app(s), {total} machine(s), {running} started.")
+    if not fleet:
+        lines.append("No Fly apps in this org yet — the elf is patrolling an "
+                     "empty workshop and will journal the first machine that appears.")
     stuck = [f"{a['name']}/{m['id']} is {m['state']}"
              for a in fleet for m in a["machines"]
              if m["state"] not in ("started", "stopped")]
@@ -202,8 +206,25 @@ pre{{white-space:pre-wrap;background:#14532d;color:#fff8e7;padding:1rem;border-r
 </div></body></html>"""
 
 
+ELF_TOKEN = os.environ.get("ELF_TOKEN", "")
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        # Sprite http exposure is authenticated; ELF_TOKEN adds a second
+        # lock when the dashboard is ever exposed more widely.
+        if ELF_TOKEN and not self.path.startswith("/healthz"):
+            given = self.headers.get("X-Elf-Token", "")
+            if "key=" in self.path:
+                given = self.path.split("key=", 1)[1].split("&")[0]
+            if given != ELF_TOKEN:
+                body = b'{"error": "elf token required"}'
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         record = patrol()
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
@@ -239,6 +260,16 @@ def main() -> int:
         return 0
     if mode == "serve":
         print(patrol()["brief"], flush=True)
+
+        def scheduler():
+            while True:
+                time.sleep(POLL_SECONDS)
+                try:
+                    print(patrol()["brief"], flush=True)
+                except Exception as exc:
+                    print(f"patrol failed: {exc}", flush=True)
+
+        threading.Thread(target=scheduler, daemon=True).start()
         server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
         print(f"Dashboard on :{PORT} (patrol every {POLL_SECONDS}s via requests)", flush=True)
         server.serve_forever()

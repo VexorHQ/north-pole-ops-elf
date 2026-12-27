@@ -27,12 +27,16 @@ fleet so you don't have to. Built during Hack-mas 2026 by Vexor.
 
 - The agent code is complete and tested locally (stdlib only, see
   below). Demo mode and the dashboard run anywhere Python 3.10+ runs.
-- A Fly.io Sprite named `hackmas` exists and was running when last
-  checked, and a read-only Machines API Sprites connector has been
-  created for it. **Deploying this agent inside the Sprite and
-  verifying a live patrol against the real fleet is still in
-  progress** — until that is verified end to end, treat any screenshot
-  or video of the dashboard as `DEMO DATA`, not live fleet data.
+- **Deployed and verified live on 2026-12-27** inside the `hackmas`
+  Sprite (org `vexordev`) as the `elf` service on port 8080
+  (authenticated exposure:
+  https://elf--hackmas--default--vexordev.sprites.app). Inside the
+  Sprite, `sprite-env connectors find api.machines.dev` returns
+  `match: connected`, and `python3 agent.py once` prints a brief with
+  source `Sprites connector -> Machines API`. The org currently has
+  0 Fly apps, so the live brief honestly reports an empty workshop;
+  `demo-real.png` / `demo-real.mp4` show that live dashboard, while
+  `demo-dashboard.png` / `demo.mp4` show labelled sample data.
 - No token, key, or state file is committed to this repo. The Machines
   API token lives only in the Sprites connector.
 
@@ -53,14 +57,15 @@ Environment variables (all optional):
 |---|---|---|
 | `FLY_ORG` | `vexordev` | Fly.io org slug to patrol |
 | `ELF_STATE_DIR` | `./state` | journal + snapshot directory |
-| `ELF_POLL_SECONDS` | `900` | patrol interval note for `serve` |
+| `ELF_POLL_SECONDS` | `900` | background patrol interval in `serve` |
 | `PORT` | `8080` | dashboard port |
 | `GATEWAY_BASE_URL` | unset | connector gateway base URL override |
+| `ELF_TOKEN` | unset | if set, dashboard/API require `X-Elf-Token` header or `?key=` |
 
 ## How the connector is found
 
 1. `$GATEWAY_BASE_URL` if set, else
-2. `sprite-env connectors find api.machines.dev --json` inside the
+2. `sprite-env connectors find api.machines.dev` inside the
    Sprite, using `connector.gateway_base_url` when `match` is
    `connected`, else
 3. labelled demo data (`DEMO DATA (no connector found)`).
