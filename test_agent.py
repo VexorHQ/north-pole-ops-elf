@@ -81,3 +81,48 @@ dash5 = agent.dashboard({**second, "alerts": [], "actions": [],
                          "traffic": tr_est, "savings_report": rep})
 assert "Traffic (all apps" in dash5 and "Weekly savings report" in dash5
 print("ROUND5 TESTS PASS", rep["patrols"], rep["realized_saving_month"])
+
+# round 6: reliability (gap, retry backoff, stale-on-error) + anomalies
+os.environ["ELF_RETRY_BASE_SECONDS"] = "0"
+gap_prev = {"at": (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+assert agent.detect_gap(gap_prev) >= 3 * 3600 - 5
+assert agent.detect_gap({"at": agent.now_iso()}) is None
+calls = {"n": 0}
+def flaky():
+    calls["n"] += 1
+    if calls["n"] < 3:
+        raise ConnectionError("boom")
+    return "ok"
+assert agent.fetch_with_retry(flaky) == ("ok", 3)
+fleet6 = [
+  {"name": "vexor-elf-workshop", "status": "suspended",
+   "volumes": [{"id": "v1", "name": "elf_toys", "size_gb": 1, "region": "sin",
+                "attached_machine_id": None}],
+   "machines": [{"id": "m1", "state": "stopped", "region": "sin",
+                 "updated_at": old_iso,
+                 "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 256},
+                 "rootfs_gb": 0.3}]},
+]
+records6 = [{"changes": [f"vexor-elf-workshop/m1: {'started -> stopped' if i % 2 else 'stopped -> started'}"],
+             "fleet": fleet6} for i in range(5)]
+anom6 = agent.anomalies(fleet6, records6)
+kinds6 = {x["kind"] for x in anom6}
+assert {"orphan-volume", "suspended-app", "expensive-region",
+        "restart-flapping"} <= kinds6, anom6
+assert any(x["kind"] == "orphan-volume" and x["saves_month"] == 0.15 for x in anom6)
+# failed connector patrol: stale label, health failure, snapshot untouched
+snap_before = agent.SNAPSHOT.read_text()
+os.environ["GATEWAY_BASE_URL"] = "http://127.0.0.1:9"
+failed = agent.patrol()
+del os.environ["GATEWAY_BASE_URL"]
+assert failed["source"].startswith(("STALE", "DEMO DATA (connector fetch failed)")), failed["source"]
+assert failed["health"]["consecutive_failures"] >= 1
+assert failed["health"]["last_error"]["kind"]
+assert agent.SNAPSHOT.read_text() == snap_before
+assert "Elf health:" in failed["brief"] and "Anomaly [" in agent.brief(
+    fleet6, [], "test", anomaly_list=anom6)
+dash6 = agent.dashboard({**second, "alerts": [], "actions": [],
+                         "health": failed["health"], "anomalies": anom6})
+assert "Elf health (reliability)" in dash6 and "orphan volume" in dash6
+assert "Try the elf" in dash6 and "/api/alerts.xml" in dash6
+print("ROUND6 TESTS PASS", sorted(kinds6), failed["health"]["last_error"]["kind"])

@@ -154,3 +154,35 @@ is gitignored and never committed.
 - **Live-cycle demo:** machine start -> external traffic -> idle
   detected (110s, delta 0) -> alert -> operator stop -> run-rate falls,
   recorded from the real dashboard with labelled TTS narration.
+
+## Round 6 — reliability, anomaly intelligence, judge UX (2026-12-27)
+
+- **Patrol reliability:** the Sprite sleeps when idle, so patrols gap.
+  A gap over `ELF_GAP_SECONDS` (default 1.5x the poll interval) is
+  journaled as a labelled catch-up patrol. Connector fetches retry
+  with exponential backoff (`ELF_RETRY_ATTEMPTS`, default 3). A failed
+  patrol keeps the previous fleet, labels the source `STALE`, records
+  the error in `state/health.json` + journal, and never overwrites the
+  snapshot timestamp — stale data cannot pose as fresh. Self-health
+  (last patrol, last success, consecutive failures, last gap, connector
+  attempts, last error) shows on the dashboard, in the brief, and at
+  `GET /api/health`. Proven in the Sprite with isolated state: a
+  simulated 3h gap journaled `patrol gap 10801s ... catch-up patrol`,
+  and a dead gateway produced `STALE (connector fetch failed after
+  retries)` with the failure recorded.
+- **Anomaly intelligence with dollars:** restart flapping (>=4 journaled
+  transitions), orphan volumes still billed, suspended apps still
+  renting rootfs/volume, expensive-region premium vs iad, long-stopped
+  machines, and run-rate spikes — each with severity and $/month where
+  it applies, on the dashboard, in the brief, in `/report`, and in
+  `/api/health`. Live proof on the real fleet: machine
+  `185d015b569068` changed state 11 times in the journal window; volume
+  `elf_toys` (1GB, sin) is attached to no machine yet billed
+  $0.15/month; both example apps are suspended yet rent $0.23 + $0.04
+  per month; sin carries a +$0.59/month region premium on that machine.
+- **Judge UX:** one nav across dashboard / try / report / history /
+  alerts feed, full-width 52px buttons on phones, reliability history
+  (gaps + failed patrols) on `/history`, anomalies on `/report`, and an
+  "Elf health + anomalies" button on `/try`. Desktop + mobile (390px)
+  screenshots audited before shipping; demo video re-recorded from the
+  round-6 dashboard with labelled TTS narration.

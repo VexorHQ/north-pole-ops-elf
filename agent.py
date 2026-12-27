@@ -62,6 +62,12 @@ TRAFFIC = STATE_DIR / "traffic.jsonl"
 # read-only try-it page for judges.
 REPORTS = STATE_DIR / "reports.jsonl"
 REPORT_SECONDS = int(os.environ.get("ELF_REPORT_SECONDS", str(7 * 24 * 3600)))
+# Round 6 (reliability + anomaly intelligence + judge UX): the Sprite
+# sleeps when idle, so patrols can gap; the connector can fail. Both are
+# journaled honestly instead of silently serving stale data as fresh.
+HEALTH = STATE_DIR / "health.json"
+GAP_SECONDS = int(os.environ.get("ELF_GAP_SECONDS", str(int(POLL_SECONDS * 1.5))))
+RETRY_ATTEMPTS = int(os.environ.get("ELF_RETRY_ATTEMPTS", "3"))
 
 DEMO_APPS = [
     {"name": "hackmas", "status": "running", "volumes": [], "machines": [
@@ -228,6 +234,151 @@ def fetch_fleet(gateway: str) -> list[dict]:
             } for m in (machines if isinstance(machines, list) else [])],
         })
     return fleet
+
+
+def parse_iso(text: str):
+    try:
+        return datetime.strptime(str(text)[:19], "%Y-%m-%dT%H:%M:%S").replace(
+            tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def fetch_with_retry(fn, attempts: int | None = None):
+    """Retry a connector call with exponential backoff.
+
+    Returns (result, attempts_used). Re-raises the last error so the
+    caller can journal it; a failed patrol never masquerades as fresh.
+    """
+    attempts = max(1, attempts or RETRY_ATTEMPTS)
+    base = float(os.environ.get("ELF_RETRY_BASE_SECONDS", "1"))
+    last = None
+    for i in range(attempts):
+        try:
+            return fn(), i + 1
+        except Exception as exc:  # connector/network failure: back off
+            last = exc
+            if i + 1 < attempts and base:
+                time.sleep(base * (2 ** i))
+    raise last
+
+
+def load_health() -> dict:
+    try:
+        return json.loads(HEALTH.read_text())
+    except Exception:
+        return {"last_patrol_at": None, "last_success_at": None,
+                "consecutive_failures": 0, "last_error": None,
+                "last_gap_seconds": None, "gaps": [], "connector_attempts": None}
+
+
+def save_health(health: dict) -> dict:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    HEALTH.write_text(json.dumps(health, indent=2))
+    return health
+
+
+def detect_gap(previous: dict, now: datetime | None = None) -> int | None:
+    """Seconds since the previous patrol when that exceeds the gap
+    threshold (Sprite asleep / service down), else None."""
+    then = parse_iso((previous or {}).get("at", ""))
+    if not then:
+        return None
+    gap = int(((now or datetime.now(timezone.utc)) - then).total_seconds())
+    return gap if gap > GAP_SECONDS else None
+
+
+def journal_records(n: int = 200) -> list[dict]:
+    try:
+        return [json.loads(x) for x in JOURNAL.read_text().strip().splitlines()[-n:]]
+    except Exception:
+        return []
+
+
+def anomalies(fleet: list[dict], records: list[dict] | None = None) -> list[dict]:
+    """Cost/state anomalies with dollar figures, from fleet + journal.
+
+    Kinds: restart flapping (>=4 journaled transitions for one machine),
+    expensive region (factor >=1.15 vs iad), orphan volume (attached to
+    no machine, still billed), suspended app still renting rootfs/volume,
+    long-stopped machine, and a run-rate spike vs the previous patrol.
+    """
+    out = []
+    records = records if records is not None else journal_records()
+    transitions: dict[str, int] = {}
+    for r in records:
+        for c in r.get("changes", []):
+            if " -> " in c:
+                key = c.split(":")[0].strip()
+                transitions[key] = transitions.get(key, 0) + 1
+    for a in fleet:
+        ids = {m["id"] for m in a["machines"]}
+        vol_month = sum(v.get("size_gb", 0) for v in a.get("volumes", [])) \
+            * VOLUME_GB_MONTH
+        for v in a.get("volumes", []):
+            if not v.get("attached_machine_id") or \
+                    v["attached_machine_id"] not in ids:
+                cost = round(v.get("size_gb", 0) * VOLUME_GB_MONTH, 2)
+                out.append({"kind": "orphan-volume", "app": a["name"],
+                            "id": v.get("name", v.get("id")), "severity": "medium",
+                            "saves_month": cost,
+                            "text": f"orphan volume {a['name']}/{v.get('name')} "
+                                    f"({v.get('size_gb')}GB in {v.get('region')}) is "
+                                    f"attached to no machine but still billed "
+                                    f"${cost:.2f}/month; destroying it saves that"})
+        if a.get("status") == "suspended":
+            rent = round(sum(machine_cost(m)["current_month"] or 0
+                             for m in a["machines"]) + vol_month, 2)
+            out.append({"kind": "suspended-app", "app": a["name"], "id": "-",
+                        "severity": "medium", "saves_month": rent,
+                        "text": f"app {a['name']} is suspended (all machines "
+                                f"stopped) yet still rents ${rent:.2f}/month of "
+                                f"rootfs/volume; destroy it or wake it on purpose"})
+        for m in a["machines"]:
+            c = machine_cost(m)
+            key = f"{a['name']}/{m['id']}"
+            n = transitions.get(key, 0)
+            if n >= 4:
+                out.append({"kind": "restart-flapping", "app": a["name"],
+                            "id": m["id"], "severity": "high", "saves_month": None,
+                            "text": f"{key} changed state {n} times in the journal "
+                                    f"window (restart flapping or repeated "
+                                    f"start/stop); now {m['state']} at "
+                                    f"${c['current_month']:.2f}/month — check logs "
+                                    f"before it flaps at 3am"})
+            factor = REGION_FACTOR.get(m.get("region", ""), 1.0)
+            if factor >= 1.15:
+                iad = round(c["started_month"] / factor, 2)
+                extra = round(c["started_month"] - iad, 2)
+                out.append({"kind": "expensive-region", "app": a["name"],
+                            "id": m["id"], "severity": "low",
+                            "saves_month": extra,
+                            "text": f"{key} sits in {m.get('region')} "
+                                    f"({factor:.2f}x iad pricing): started it costs "
+                                    f"${c['started_month']:.2f}/month vs ${iad:.2f} "
+                                    f"in iad (+${extra:.2f}/month region premium)"})
+            then = parse_iso(m.get("updated_at", ""))
+            if m["state"] == "stopped" and then:
+                days = (datetime.now(timezone.utc) - then).days
+                if days >= 7:
+                    out.append({"kind": "long-stopped", "app": a["name"],
+                                "id": m["id"], "severity": "low",
+                                "saves_month": c["stopped_month"],
+                                "text": f"{key} stopped for {days}d still rents "
+                                        f"${c['stopped_month']:.2f}/month rootfs; "
+                                        f"destroying it saves that"})
+    points = [fleet_costs(r["fleet"])["total_month"] for r in records
+              if r.get("fleet") is not None]
+    if len(points) >= 2 and points[-2] > 0:
+        jump = round(points[-1] - points[-2], 2)
+        if jump >= 1.0 and points[-1] >= points[-2] * 1.5:
+            out.append({"kind": "cost-spike", "app": "-", "id": "-",
+                        "severity": "high", "saves_month": jump,
+                        "text": f"fleet run-rate spiked ${points[-2]:.2f} -> "
+                                f"${points[-1]:.2f}/month (+${jump:.2f}) since "
+                                f"the previous patrol"})
+    rank = {"high": 0, "medium": 1, "low": 2}
+    return sorted(out, key=lambda x: rank.get(x["severity"], 3))
 
 
 def load_snapshot() -> dict:
@@ -478,7 +629,9 @@ def brief(fleet: list[dict], changes: list[str], source: str,
           traffic: dict | None = None,
           idle: list[dict] | None = None,
           actions: list[dict] | None = None,
-          alerts: list[dict] | None = None) -> str:
+          alerts: list[dict] | None = None,
+          health: dict | None = None,
+          anomaly_list: list[dict] | None = None) -> str:
     lines = [f"North Pole Ops Elf brief — {now_iso()} (source: {source})"]
     total = sum(len(a["machines"]) for a in fleet)
     running = sum(1 for a in fleet for m in a["machines"] if m["state"] == "started")
@@ -533,6 +686,18 @@ def brief(fleet: list[dict], changes: list[str], source: str,
                      f"(mode {ACTION_MODE}, allowlist {sorted(ALLOW_APPS)}).")
     if alerts:
         lines.append("Alert: " + alerts[0]["text"])
+    for x in (anomaly_list or [])[:5]:
+        lines.append(f"Anomaly [{x['severity']}/{x['kind']}]: {x['text']}.")
+    if health:
+        err = health.get("last_error") or {}
+        lines.append(
+            f"Elf health: last patrol {health.get('last_patrol_at')}, "
+            f"last success {health.get('last_success_at')}, "
+            f"consecutive failures {health.get('consecutive_failures', 0)}, "
+            f"last gap {str(health.get('last_gap_seconds')) + 's' if health.get('last_gap_seconds') else 'none'}, "
+            f"connector attempts {health.get('connector_attempts')}, "
+            f"last error {err.get('kind', 'none')}"
+            + (f" at {err.get('at')}" if err.get("at") else "") + ".")
     return "\n".join(lines)
 
 
@@ -613,15 +778,78 @@ def maybe_weekly_report() -> dict | None:
 
 
 def patrol(force_demo: bool = False) -> dict:
+    """One patrol, reliability-first (round 6).
+
+    - Connector fetch retries with exponential backoff.
+    - A gap since the previous patrol (Sprite asleep) is journaled as a
+      labelled catch-up, never silently smoothed over.
+    - A failed patrol keeps the previous fleet, labels the source STALE,
+      records health + journal error, and does NOT overwrite the snapshot
+      timestamp, so stale data can never pose as fresh.
+    """
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    previous = load_snapshot()
+    health = load_health()
+    gap = detect_gap(previous)
     gateway = None if force_demo else discover_gateway()
+    error, attempts = None, None
     if gateway:
-        fleet, source = fetch_fleet(gateway), "Sprites connector -> Machines API"
+        try:
+            fleet, attempts = fetch_with_retry(lambda: fetch_fleet(gateway))
+            source = "Sprites connector -> Machines API"
+        except Exception as exc:
+            attempts = RETRY_ATTEMPTS
+            error = {"at": now_iso(), "kind": exc.__class__.__name__,
+                     "text": str(exc)[:200]}
+            fleet = previous.get("fleet") or DEMO_APPS
+            source = ("STALE (connector fetch failed after retries; showing "
+                      "previous patrol)" if previous.get("fleet") else
+                      "DEMO DATA (connector fetch failed)")
+    elif force_demo:
+        fleet, source = DEMO_APPS, "DEMO DATA (no connector found)"
+    elif previous.get("fleet") and "connector" in str(previous.get("source", "")):
+        error = {"at": now_iso(), "kind": "NoConnector",
+                 "text": "connector discovery found no connected gateway"}
+        fleet = previous["fleet"]
+        source = "STALE (connector unreachable; showing previous patrol)"
     else:
         fleet, source = DEMO_APPS, "DEMO DATA (no connector found)"
-    previous = load_snapshot()
+
+    health["last_patrol_at"] = now_iso()
+    health["connector_attempts"] = attempts
+    if gap:
+        health["last_gap_seconds"] = gap
+        health["gaps"] = (health.get("gaps") or [])[-9:] + [
+            {"at": now_iso(), "gap_seconds": gap}]
+    if error:
+        health["consecutive_failures"] = health.get("consecutive_failures", 0) + 1
+        health["last_error"] = error
+        save_health(health)
+        changes = [f"patrol failed ({error['kind']}): {error['text']}; "
+                   f"previous fleet kept, source labelled STALE"]
+        alerts = make_alerts(changes, [])
+        record = {"at": now_iso(), "source": source, "fleet": None,
+                  "changes": changes, "error": error, "health": health,
+                  "gap_seconds": gap, "alerts": recent_alerts()}
+        with JOURNAL.open("a") as fh:
+            fh.write(json.dumps(record) + "\n")
+        shown = {**record, "fleet": fleet, "traffic": previous.get("traffic", {}),
+                 "idle": [], "actions": [],
+                 "savings_report": previous.get("savings_report") or savings_report()}
+        shown["anomalies"] = anomalies(fleet)
+        shown["brief"] = brief(fleet, changes, source, shown["traffic"], [], [],
+                               recent_alerts(), health, shown["anomalies"])
+        shown["costs"] = fleet_costs(fleet)
+        return shown
+
+    health["last_success_at"] = now_iso()
+    health["consecutive_failures"] = 0
+    save_health(health)
     changes = diff_fleet(previous.get("fleet", []), fleet) if previous else \
         ["first patrol: baseline recorded"]
+    if gap:
+        changes = [f"patrol gap {gap}s (Sprite asleep or service down); "
+                   f"catch-up patrol — changes during the gap are journaled now"] + changes
     traffic = probe_traffic(fleet, previous) if gateway else {}
     idle = idle_candidates(fleet, traffic=traffic) if gateway else []
     actions = []
@@ -632,17 +860,19 @@ def patrol(force_demo: bool = False) -> dict:
             actions.append({**x, "result": "would-stop (dry-run)"})
     alerts = make_alerts(changes, actions)
     report = maybe_weekly_report() if gateway else None
+    anomaly_list = anomalies(fleet, journal_records() + [{"changes": changes, "fleet": fleet}])
     record = {"at": now_iso(), "source": source, "fleet": fleet,
               "savings_report": report or savings_report(),
               "changes": changes, "idle": idle, "actions": actions, "traffic": traffic,
-              "alerts": recent_alerts()}
+              "alerts": recent_alerts(), "health": health,
+              "gap_seconds": gap, "anomalies": anomaly_list}
     with JOURNAL.open("a") as fh:
         fh.write(json.dumps(record) + "\n")
     SNAPSHOT.write_text(json.dumps(record, indent=2))
-    record["brief"] = brief(fleet, changes, source, traffic, idle, actions, recent_alerts())
+    record["brief"] = brief(fleet, changes, source, traffic, idle, actions,
+                            recent_alerts(), health, anomaly_list)
     record["costs"] = fleet_costs(fleet)
     return record
-
 
 SVG_TREE = ('<svg width="34" height="34" viewBox="0 0 24 24" fill="none" '
             'aria-hidden="true"><path d="M12 2l4 6h-2.5L18 14h-3l3.5 5H5.5L9 14H6l4.5-6H8z" '
@@ -687,6 +917,26 @@ def cost_chart(points: list[dict]) -> str:
 
 
 
+NAV = ("<nav class=nav aria-label='Elf pages'>"
+       "<a href='/'>Dashboard</a><a href='/try'>Try the elf</a>"
+       "<a href='/report'>Savings report</a><a href='/history'>History</a>"
+       "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
+PAGE_CSS = ("*{box-sizing:border-box}body{font-family:Georgia,serif;"
+            "background:#fff8e7;color:#33241a;padding:1rem;max-width:860px;"
+            "margin:auto;line-height:1.45}h1{color:#7a1020;font-size:clamp(1.4rem,6vw,2.2rem)}"
+            "h2{color:#14532d;border-bottom:4px dotted #b91c1c;padding-bottom:.2rem}"
+            ".nav{display:flex;flex-wrap:wrap;gap:.5rem;margin:.8rem 0}"
+            ".nav a{background:#14532d;color:#fff8e7;text-decoration:none;"
+            "padding:.65rem .9rem;border-radius:999px;border:3px dashed #facc15;"
+            "font-weight:bold}button{min-height:52px;padding:.7rem 1rem;margin:.25rem;"
+            "border-radius:12px;border:3px solid #14532d;background:#7a1020;"
+            "color:#facc15;font:inherit;font-weight:bold;cursor:pointer}"
+            "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;"
+            "color:#fff8e7;padding:1rem;border-radius:10px}li{overflow-wrap:anywhere;margin:.3rem 0}"
+            "@media(max-width:560px){.nav a{flex:1 1 42%;text-align:center}"
+            "button{width:100%;margin:.3rem 0}}")
+
+
 def dashboard(record: dict) -> str:
     def cost_cell(m):
         c = machine_cost(m)
@@ -725,6 +975,26 @@ def dashboard(record: dict) -> str:
         + "</li>"
         for name, tr in (record.get("traffic") or {}).items()) or \
         "<li>No started app to probe this patrol.</li>"
+    health = record.get("health") or load_health()
+    err = health.get("last_error") or {}
+    health_html = (
+        f"<ul><li>Last patrol: <b>{html.escape(str(health.get('last_patrol_at')))}</b></li>"
+        f"<li>Last successful patrol: <b>{html.escape(str(health.get('last_success_at')))}</b></li>"
+        f"<li>Consecutive failures: <b>{health.get('consecutive_failures', 0)}</b> · "
+        f"connector attempts last patrol: <b>{health.get('connector_attempts')}</b> "
+        f"(retry with backoff, max {RETRY_ATTEMPTS})</li>"
+        f"<li>Last patrol gap: <b>{str(health.get('last_gap_seconds')) + 's' if health.get('last_gap_seconds') else 'none yet'}</b> "
+        f"(Sprite asleep gaps are journaled as catch-up patrols)</li>"
+        f"<li>Last error: <b>{html.escape(str(err.get('kind', 'none')))}</b>"
+        + (f" at {html.escape(str(err.get('at')))}" if err.get("at") else "")
+        + "</li></ul>")
+    anomaly_list = record.get("anomalies")
+    if anomaly_list is None:
+        anomaly_list = anomalies(record.get("fleet", []))
+    anomaly_items = "".join(
+        f"<li><b>[{html.escape(x['severity'])}/{html.escape(x['kind'])}]</b> "
+        f"{html.escape(x['text'])}.</li>" for x in anomaly_list) or \
+        "<li>No anomalies. The workshop hums.</li>"
     actions = record.get("actions") or []
     action_items = "".join(
         f"<li>elf {html.escape(str(x.get('result')))} "
@@ -756,12 +1026,18 @@ td,th{{border-bottom:2px dotted #b91c1c;padding:.45rem;text-align:left;overflow-
 pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;color:#fff8e7;
 padding:1rem;border-radius:10px;border:4px dashed #facc15}}
 li{{overflow-wrap:anywhere;margin:.25rem 0}}
+.nav{{display:flex;flex-wrap:wrap;gap:.5rem;margin:.8rem 0}}
+.nav a{{background:#14532d;color:#fff8e7;text-decoration:none;padding:.65rem .9rem;border-radius:999px;border:3px dashed #facc15;font-weight:bold}}
+@media(max-width:560px){{.nav a{{flex:1 1 42%;text-align:center}} .card{{padding:1rem}}}}
 </style></head><body><div class=card>
 <h1>{SVG_TREE} North Pole Ops Elf {SVG_SOCK}</h1>
 <div class=zig></div>
+{NAV}
 <p class=src>Personal agent living on a Fly.io Sprite · source: {record['source']} · {record['at']}</p>
 <p>{badge}</p>
 <pre>{html.escape(record['brief'])}</pre>
+<h2>Elf health (reliability)</h2>{health_html}
+<h2>Anomalies (cost/state, with dollars)</h2><ul>{anomaly_items}</ul>
 <h2>Traffic (all apps, confidence-labelled)</h2><ul>{traffic_rows}</ul>
 <h2>Savings</h2>{savings_html}
 <h2>Alerts</h2><ul>{alert_items}</ul>
@@ -847,15 +1123,23 @@ class Handler(BaseHTTPRequestHandler):
                                     record.get("source", "?"),
                                     record.get("traffic"),
                                     record.get("idle"), record.get("actions"),
-                                    record.get("alerts"))
+                                    record.get("alerts"),
+                                    record.get("health") or load_health(),
+                                    record.get("anomalies"))
         if self.path.startswith("/api/brief"):
             body, ctype = json.dumps(
-                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts", "traffic")},
+                {**{k: record.get(k) for k in ("at", "source", "fleet", "changes", "brief", "idle", "actions", "alerts", "traffic", "health", "anomalies", "gap_seconds")},
                  "costs": fleet_costs(record.get("fleet", [])),
                  "savings_report": {k: (record.get("savings_report") or {}).get(k)
                                     for k in ("generated_at", "window_days", "patrols",
                                               "run_rate_peak_month", "run_rate_now_month",
                                               "realized_saving_month")}},
+                indent=2).encode(), "application/json"
+        elif self.path.startswith("/api/health"):
+            body, ctype = json.dumps(
+                {"health": load_health(), "gap_threshold_seconds": GAP_SECONDS,
+                 "retry_attempts": RETRY_ATTEMPTS,
+                 "anomalies": anomalies(record.get("fleet", []))},
                 indent=2).encode(), "application/json"
         elif self.path.startswith("/api/history"):
             try:
@@ -879,11 +1163,14 @@ class Handler(BaseHTTPRequestHandler):
                 f"saves ${x.get('saves_month')}/month</li>" for x in r["actions"])
             chg = "".join(f"<li>{html.escape(str(c.get('at')))} "
                           f"{html.escape(str(c.get('text')))}</li>" for c in r["changes"])
+            anom_rows = "".join(
+                f"<li><b>[{html.escape(x['severity'])}/{html.escape(x['kind'])}]</b> "
+                f"{html.escape(x['text'])}.</li>"
+                for x in anomalies(record.get("fleet", [])))
             body = (f"<!doctype html><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf weekly savings report</title>"
-                    f"<body style='font-family:Georgia,serif;background:#fff8e7;"
-                    f"color:#33241a;padding:1rem;max-width:820px;margin:auto'>"
+                    f"<title>Elf weekly savings report</title><style>{PAGE_CSS}</style>"
+                    f"<body>{NAV}"
                     f"<h1>North Pole Ops Elf — weekly savings report</h1>"
                     f"<p>Generated {r['generated_at']} · window {r['window_days']} days · "
                     f"{r['patrols']} patrols · {html.escape(r['source'])}</p>"
@@ -891,6 +1178,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"→ now <b>${r['run_rate_now_month']}/month</b><br>"
                     f"Realized saving <b>${r['realized_saving_month']}/month</b></p>"
                     f"{cost_chart(r.get('points', []))}"
+                    f"<h2>Anomalies now</h2><ul>{anom_rows or '<li>none</li>'}</ul>"
                     f"<h2>Elf actions</h2><ul>{act or '<li>none in window</li>'}</ul>"
                     f"<h2>State changes</h2><ul>{chg or '<li>none in window</li>'}</ul>"
                     f"<p><a href='/'>dashboard</a> · <a href='/api/report'>JSON</a> · "
@@ -899,20 +1187,21 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/try"):
             body = ("""<!doctype html><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'>
-<title>Try the elf</title>
-<body style='font-family:Georgia,serif;background:#fff8e7;color:#33241a;padding:1rem;max-width:820px;margin:auto'>
+<title>Try the elf</title><style>__CSS__</style>
+<body>__NAV__
 <h1>Try North Pole Ops Elf (read-only)</h1>
 <p>These buttons call the elf's live read-only API on its Sprite. Nothing here can stop, delete, or change anything.</p>
 <p><button onclick="go('/api/brief')">Latest brief</button>
 <button onclick="go('/api/report')">Weekly savings report</button>
 <button onclick="go('/api/costs')">Daily costs</button>
 <button onclick="go('/api/alerts.xml')">Alerts feed</button>
-<button onclick="go('/api/history')">Patrol history</button></p>
-<pre id=out style='white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;color:#fff8e7;padding:1rem;border-radius:10px'>Pick one.</pre>
+<button onclick="go('/api/history')">Patrol history</button>
+<button onclick="go('/api/health')">Elf health + anomalies</button></p>
+<pre id=out>Pick one. On a phone each button is full-width.</pre>
 <script>
 async function go(u){const o=document.getElementById('out');o.textContent='Asking the elf...';
 try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e){o.textContent='Elf unreachable: '+e;}}
-</script><p><a href='/'>dashboard</a> · <a href='/report'>savings report</a></p></body>""").encode()
+</script><p><a href='/'>dashboard</a> · <a href='/report'>savings report</a></p></body>""".replace("__CSS__", PAGE_CSS).replace("__NAV__", NAV)).encode()
             ctype = "text/html; charset=utf-8"
         elif self.path.startswith("/api/costs"):
             body, ctype = json.dumps(
@@ -927,15 +1216,24 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
                 f"<li><b>{html.escape(a.get('at',''))}</b> "
                 f"{html.escape(a.get('text',''))}</li>"
                 for a in recent_alerts(50))
+            rel_rows = "".join(
+                f"<li><b>{html.escape(str(r.get('at')))}</b> "
+                + (f"gap {r.get('gap_seconds')}s catch-up" if r.get("gap_seconds")
+                   else f"patrol failed ({html.escape(str((r.get('error') or {}).get('kind')))})")
+                + "</li>"
+                for r in journal_records(100)
+                if r.get("gap_seconds") or r.get("error"))
             body = (f"<!doctype html><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf history</title><body style='font-family:Georgia,serif;"
-                    f"background:#fff8e7;color:#33241a;padding:1rem;max-width:800px;margin:auto'>"
+                    f"<title>Elf history</title><style>{PAGE_CSS}</style>"
+                    f"<body>{NAV}"
                     f"<h1>North Pole Ops Elf — history</h1>"
                     f"<p>Alerts feed: <a href='/api/alerts.xml'>/api/alerts.xml</a> · "
                     f"Costs JSON: <a href='/api/costs'>/api/costs</a> · "
                     f"<a href='/'>dashboard</a></p>"
                     f"<h2>Daily cost run-rate</h2><ul>{hist_rows or '<li>no journal yet</li>'}</ul>"
+                    f"<h2>Reliability (gaps + failed patrols)</h2>"
+                    f"<ul>{rel_rows or '<li>no gaps or failures journaled</li>'}</ul>"
                     f"<h2>Alerts</h2><ul>{alert_rows or '<li>no alerts</li>'}</ul>"
                     f"</body>").encode()
             ctype = "text/html; charset=utf-8"
