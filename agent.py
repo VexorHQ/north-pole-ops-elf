@@ -1635,8 +1635,7 @@ def cost_chart(points: list[dict]) -> str:
     return (f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" '
             f'aria-label="Fleet run-rate chart: peak ${hi:.2f} per month, '
             f'low ${lo:.2f}, now ${vals[-1]:.2f}, {len(pts)} patrols" '
-            f'style="background:#fff8e7;'
-            f'border:3px dashed #14532d;border-radius:10px">'
+            f'class=chart>'
             f'<polyline points="{line}" fill="none" stroke="#14532d" stroke-width="3"/>'
             f'{dots}'
             f'<text x="{pad}" y="18" font-size="15" fill="#7a1020">peak ${hi:.2f}/month</text>'
@@ -1652,6 +1651,7 @@ NAV = ("<a class=skip href='#main'>Skip to content</a>"
        "<a href='/report'>Savings report</a><a href='/policy'>Policy</a>"
        "<a href='/whatif'>What-if</a><a href='/budget'>Budget</a>"
        "<a href='/timeline'>Timeline</a><a href='/history'>History</a>"
+       "<a href='/status'>Status</a>"
        "<a href='/api/alerts.xml'>Alerts feed</a></nav>")
 PAGE_CSS = ("*{box-sizing:border-box;font-variant-numeric:tabular-nums}"
             "body{font-family:Georgia,serif;"
@@ -1664,6 +1664,10 @@ PAGE_CSS = ("*{box-sizing:border-box;font-variant-numeric:tabular-nums}"
             "font-weight:bold}button{min-height:52px;padding:.7rem 1rem;margin:.25rem;"
             "border-radius:12px;border:3px solid #14532d;background:#7a1020;"
             "color:#facc15;font:inherit;font-weight:bold;cursor:pointer}"
+            ".chart{background:#fff8e7;border:3px dashed #14532d;border-radius:10px}"
+            ".big{font-size:1.3rem}.statusgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.7rem}"
+            ".stat{border:3px dashed #14532d;border-radius:14px;padding:.8rem;background:#fff}"
+            ".stat b{display:block;font-size:1.35rem;color:#7a1020}"
             "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;"
             "color:#fff8e7;padding:1rem;border-radius:10px}li{overflow-wrap:anywhere;margin:.3rem 0}"
             ".skip{position:absolute;left:-9999px;top:0;background:#7a1020;"
@@ -1676,6 +1680,12 @@ PAGE_CSS = ("*{box-sizing:border-box;font-variant-numeric:tabular-nums}"
             "@media(max-width:560px){.nav a{flex:1 1 42%;text-align:center}"
             "button{width:100%;margin:.3rem 0}}")
 
+ELF_CSS = PAGE_CSS + '*{box-sizing:border-box;font-variant-numeric:tabular-nums}\nbody.dash{font-family:Georgia,serif;color:#fff8e7;margin:0;padding:1rem;background:repeating-linear-gradient(0deg,#7a1020 0 34px,#facc15 34px 40px,#14532d 40px 74px,#38bdf8 74px 80px,#b91c1c 80px 114px,#fff8e7 114px 120px)}\n.card{background:#fff8e7;color:#33241a;border:8px solid #14532d;outline:5px dashed #b91c1c;\noutline-offset:-16px;border-radius:22px;padding:1.4rem;max-width:900px;margin:auto;\nbox-shadow:0 14px 44px #000a}\n.zig{height:20px;background:linear-gradient(135deg,#facc15 25%,transparent 25%) -10px 0/20px 20px,linear-gradient(225deg,#facc15 25%,transparent 25%) -10px 0/20px 20px;margin:.6rem 0}\nh1{margin:.2rem 0;font-size:clamp(1.5rem,6vw,2.4rem);color:#7a1020;\ntext-shadow:2px 2px 0 #facc15,-1px -1px 0 #38bdf8}\nh2{color:#14532d;border-bottom:4px dotted #b91c1c;padding-bottom:.2rem}\n.src{font-style:italic} .badge{display:inline-flex;gap:.4rem;align-items:center;\nbackground:#7a1020;color:#facc15;border:3px dashed #facc15;border-radius:999px;\npadding:.35rem .8rem;font-weight:bold;max-width:100%;overflow-wrap:anywhere}\n.tbl{overflow-x:auto} table{width:100%;border-collapse:collapse;min-width:560px}\ntd,th{border-bottom:2px dotted #b91c1c;padding:.45rem;text-align:left;overflow-wrap:anywhere}\npre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;color:#fff8e7;\npadding:1rem;border-radius:10px;border:4px dashed #facc15}\nli{overflow-wrap:anywhere;margin:.25rem 0}\n.nav{display:flex;flex-wrap:wrap;gap:.5rem;margin:.8rem 0}\n.nav a{background:#14532d;color:#fff8e7;text-decoration:none;padding:.65rem .9rem;border-radius:999px;border:3px dashed #facc15;font-weight:bold}\n.skip{position:absolute;left:-9999px;top:0;background:#7a1020;color:#fff8e7;padding:.7rem 1rem;z-index:9;font-weight:bold}\n.skip:focus{left:0} a:focus-visible,button:focus-visible{outline:4px solid #b91c1c;outline-offset:3px}\n@media(max-width:560px){.nav a{flex:1 1 42%;text-align:center} .card{padding:1rem}}'
+TRY_JS = ("document.querySelectorAll('button[data-url]').forEach(b=>"
+          "b.addEventListener('click',async()=>{const o=document.getElementById('out');"
+          "o.textContent='Asking the elf...';try{const r=await fetch(b.dataset.url);"
+          "o.textContent=(await r.text()).slice(0,6000);}catch(e){"
+          "o.textContent='Elf unreachable: '+e;}}));\n")
 
 def dashboard(record: dict) -> str:
     def cost_cell(m):
@@ -1802,30 +1812,7 @@ def dashboard(record: dict) -> str:
            "linear-gradient(225deg,#facc15 25%,transparent 25%) -10px 0/20px 20px")
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>North Pole Ops Elf</title><style>
-*{{box-sizing:border-box;font-variant-numeric:tabular-nums}}
-body{{font-family:Georgia,serif;color:#fff8e7;margin:0;padding:1rem;background:{knit}}}
-.card{{background:#fff8e7;color:#33241a;border:8px solid #14532d;outline:5px dashed #b91c1c;
-outline-offset:-16px;border-radius:22px;padding:1.4rem;max-width:900px;margin:auto;
-box-shadow:0 14px 44px #000a}}
-.zig{{height:20px;background:{zig};margin:.6rem 0}}
-h1{{margin:.2rem 0;font-size:clamp(1.5rem,6vw,2.4rem);color:#7a1020;
-text-shadow:2px 2px 0 #facc15,-1px -1px 0 #38bdf8}}
-h2{{color:#14532d;border-bottom:4px dotted #b91c1c;padding-bottom:.2rem}}
-.src{{font-style:italic}} .badge{{display:inline-flex;gap:.4rem;align-items:center;
-background:#7a1020;color:#facc15;border:3px dashed #facc15;border-radius:999px;
-padding:.35rem .8rem;font-weight:bold;max-width:100%;overflow-wrap:anywhere}}
-.tbl{{overflow-x:auto}} table{{width:100%;border-collapse:collapse;min-width:560px}}
-td,th{{border-bottom:2px dotted #b91c1c;padding:.45rem;text-align:left;overflow-wrap:anywhere}}
-pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#14532d;color:#fff8e7;
-padding:1rem;border-radius:10px;border:4px dashed #facc15}}
-li{{overflow-wrap:anywhere;margin:.25rem 0}}
-.nav{{display:flex;flex-wrap:wrap;gap:.5rem;margin:.8rem 0}}
-.nav a{{background:#14532d;color:#fff8e7;text-decoration:none;padding:.65rem .9rem;border-radius:999px;border:3px dashed #facc15;font-weight:bold}}
-.skip{{position:absolute;left:-9999px;top:0;background:#7a1020;color:#fff8e7;padding:.7rem 1rem;z-index:9;font-weight:bold}}
-.skip:focus{{left:0}} a:focus-visible,button:focus-visible{{outline:4px solid #b91c1c;outline-offset:3px}}
-@media(max-width:560px){{.nav a{{flex:1 1 42%;text-align:center}} .card{{padding:1rem}}}}
-</style></head><body><main class=card id=main tabindex=-1>
+<title>North Pole Ops Elf</title><link rel=stylesheet href=/assets/elf.css></head><body class=dash><main class=card id=main tabindex=-1>
 <h1>{SVG_TREE} North Pole Ops Elf {SVG_SOCK}</h1>
 <div class=zig></div>
 {NAV}
@@ -1892,8 +1879,8 @@ ELF_TOKEN = os.environ.get("ELF_TOKEN", "")
 # validated numeric params (limit=abc used to crash the handler).
 SECURITY_HEADERS = (
     ("Content-Security-Policy",
-     "default-src 'self'; script-src 'unsafe-inline'; "
-     "style-src 'unsafe-inline'; img-src 'self' data:; "
+     "default-src 'self'; script-src 'self'; "
+     "style-src 'self'; img-src 'self' data:; "
      "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
      "form-action 'none'"),
     ("X-Content-Type-Options", "nosniff"),
@@ -1903,7 +1890,8 @@ SECURITY_HEADERS = (
 )
 GET_ROUTES = {
     "/", "/healthz", "/policy", "/budget", "/timeline", "/whatif",
-    "/report", "/try", "/history",
+    "/report", "/try", "/history", "/status",
+    "/assets/elf.css", "/assets/try.js", "/api/status",
     "/api/brief", "/api/health", "/api/forecast", "/api/policy",
     "/api/budget", "/api/timeline", "/api/whatif", "/api/export.json",
     "/api/history", "/api/alerts.xml", "/api/report", "/api/costs",
@@ -1922,6 +1910,36 @@ def safe_limit(raw, default=200, lo=1, hi=500) -> int:
         return max(lo, min(int(raw), hi))
     except (TypeError, ValueError):
         return default
+
+
+
+def status_summary(record):
+    """One-screen public status: is the elf awake, what does the fleet
+    cost, is anything wrong. Derived only from the last patrol record."""
+    fleet = record.get("fleet", [])
+    machines = [m for a in fleet for m in a.get("machines", [])]
+    health = load_health()
+    budget = record.get("budget") or {}
+    at = record.get("at") or ""
+    age = None
+    try:
+        age = max(0, int((datetime.now(timezone.utc)
+                          - datetime.fromisoformat(at.replace("Z", "+00:00"))
+                          ).total_seconds()))
+    except Exception:
+        pass
+    return {
+        "agent": "North Pole Ops Elf", "round": 12,
+        "source": record.get("source"), "last_patrol_at": at,
+        "last_patrol_age_seconds": age,
+        "apps": len(fleet), "machines": len(machines),
+        "started": sum(1 for m in machines if m.get("state") == "started"),
+        "run_rate_month": fleet_costs(fleet)["total_month"],
+        "budget_level": budget.get("level"),
+        "anomalies": len(anomalies(fleet)),
+        "consecutive_failures": health.get("consecutive_failures", 0),
+        "last_error": (health.get("last_error") or {}).get("kind"),
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2102,7 +2120,7 @@ class Handler(BaseHTTPRequestHandler):
                 ) if POLICY_HISTORY.exists() else ""
             body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf savings policy</title><style>{PAGE_CSS}</style>"
+                    f"<title>Elf savings policy</title><link rel=stylesheet href=/assets/elf.css>"
                     f"</head><body>{NAV}<main id=main tabindex=-1><h1>North Pole Ops Elf — savings policy</h1>"
                     f"<p>Read-only for the public. The owner edits <code>policy.json</code> "
                     f"on the Sprite; every change is journaled below. A policy can only "
@@ -2125,7 +2143,7 @@ class Handler(BaseHTTPRequestHandler):
                 record.get("policy"), record.get("idle"))
             body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf budget guard</title><style>{PAGE_CSS}</style>"
+                    f"<title>Elf budget guard</title><link rel=stylesheet href=/assets/elf.css>"
                     f"</head><body>{NAV}<main id=main tabindex=-1><h1>Budget guard — staged 50/80/100%</h1>"
                     f"<p>Level <b>[{html.escape(str(b.get('level')))}]</b> · "
                     f"run-rate <b>${b.get('run_rate_month')}/month</b> vs "
@@ -2161,7 +2179,7 @@ class Handler(BaseHTTPRequestHandler):
                 for e in tl["events"])
             body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf timeline</title><style>{PAGE_CSS}</style>"
+                    f"<title>Elf timeline</title><link rel=stylesheet href=/assets/elf.css>"
                     f"</head><body>{NAV}<main id=main tabindex=-1><h1>Elf timeline</h1>"
                     f"<p>Journal + alerts + actions + daily costs, newest "
                     f"first. {tl['total_matching']} matching event(s), "
@@ -2193,7 +2211,7 @@ class Handler(BaseHTTPRequestHandler):
                 for s in w["scenarios"])
             body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf what-if simulator</title><style>{PAGE_CSS}</style>"
+                    f"<title>Elf what-if simulator</title><link rel=stylesheet href=/assets/elf.css>"
                     f"</head><body>{NAV}<main id=main tabindex=-1><h1>What-if simulator (read-only)</h1>"
                     f"<p>Simulated from the real fleet's last patrol. "
                     f"Nothing here changes anything. Current run-rate "
@@ -2246,12 +2264,12 @@ class Handler(BaseHTTPRequestHandler):
                 for x in anomalies(record.get("fleet", [])))
             body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf weekly savings report</title><style>{PAGE_CSS}</style>"
+                    f"<title>Elf weekly savings report</title><link rel=stylesheet href=/assets/elf.css>"
                     f"</head><body>{NAV}<main id=main tabindex=-1>"
                     f"<h1>North Pole Ops Elf — weekly savings report</h1>"
                     f"<p>Generated {r['generated_at']} · window {r['window_days']} days · "
                     f"{r['patrols']} patrols · {html.escape(r['source'])}</p>"
-                    f"<p style='font-size:1.3rem'>Run-rate peak <b>${r['run_rate_peak_month']}/month</b> "
+                    f"<p class=big>Run-rate peak <b>${r['run_rate_peak_month']}/month</b> "
                     f"→ now <b>${r['run_rate_now_month']}/month</b><br>"
                     f"Realized saving <b>${r['realized_saving_month']}/month</b></p>"
                     f"{cost_chart(r.get('points', []))}"
@@ -2271,31 +2289,28 @@ class Handler(BaseHTTPRequestHandler):
         elif self.route() == "/try":
             body = ("""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'>
-<title>Try the elf</title><style>__CSS__</style></head>
+<title>Try the elf</title><link rel=stylesheet href=/assets/elf.css></head>
 <body>__NAV__<main id=main tabindex=-1>
 <h1>Try North Pole Ops Elf (read-only)</h1>
 <p>These buttons call the elf's live read-only API on its Sprite. Nothing here can stop, delete, or change anything.</p>
-<p><button onclick="go('/api/brief')">Latest brief</button>
-<button onclick="go('/api/report')">Weekly savings report</button>
-<button onclick="go('/api/costs')">Daily costs</button>
-<button onclick="go('/api/alerts.xml')">Alerts feed</button>
-<button onclick="go('/api/history')">Patrol history</button>
-<button onclick="go('/api/health')">Elf health + anomalies</button>
-<button onclick="go('/api/forecast')">End-of-month forecast</button>
-<button onclick="go('/api/policy')">Savings policy (read-only)</button>
-<button onclick="go('/api/whatif')">What-if simulator</button>
-<button onclick="go('/api/export.json')">Export bundle (JSON)</button>
-<button onclick="go('/api/budget')">Budget guard</button>
-<button onclick="go('/api/timeline')">Timeline</button></p>
+<p><button data-url="/api/brief">Latest brief</button>
+<button data-url="/api/report">Weekly savings report</button>
+<button data-url="/api/costs">Daily costs</button>
+<button data-url="/api/alerts.xml">Alerts feed</button>
+<button data-url="/api/history">Patrol history</button>
+<button data-url="/api/health">Elf health + anomalies</button>
+<button data-url="/api/forecast">End-of-month forecast</button>
+<button data-url="/api/policy">Savings policy (read-only)</button>
+<button data-url="/api/whatif">What-if simulator</button>
+<button data-url="/api/export.json">Export bundle (JSON)</button>
+<button data-url="/api/budget">Budget guard</button>
+<button data-url="/api/timeline">Timeline</button></p>
 <p>Downloads: <a href='/api/export/journal.csv'>journal.csv</a> ·
 <a href='/api/export/alerts.csv'>alerts.csv</a> ·
 <a href='/api/export/costs.csv'>costs.csv</a> ·
 <a href='/api/export.json'>export.json</a></p>
 <pre id=out aria-live=polite aria-label='Elf API response'>Pick one. On a phone each button is full-width.</pre>
-<script>
-async function go(u){const o=document.getElementById('out');o.textContent='Asking the elf...';
-try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e){o.textContent='Elf unreachable: '+e;}}
-</script><p><a href='/'>dashboard</a> · <a href='/report'>savings report</a></p></main></body>""".replace("__CSS__", PAGE_CSS).replace("__NAV__", NAV)).encode()
+<script src=/assets/try.js defer></script><p><a href='/'>dashboard</a> · <a href='/report'>savings report</a></p></main></body>""".replace("__NAV__", NAV)).encode()
             ctype = "text/html; charset=utf-8"
         elif self.route() == "/api/costs":
             body, ctype = json.dumps(
@@ -2319,7 +2334,7 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
                 if r.get("gap_seconds") or r.get("error"))
             body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
                     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-                    f"<title>Elf history</title><style>{PAGE_CSS}</style>"
+                    f"<title>Elf history</title><link rel=stylesheet href=/assets/elf.css>"
                     f"</head><body>{NAV}<main id=main tabindex=-1>"
                     f"<h1>North Pole Ops Elf — history</h1>"
                     f"<p>Alerts feed: <a href='/api/alerts.xml'>/api/alerts.xml</a> · "
@@ -2330,6 +2345,36 @@ try{const r=await fetch(u);o.textContent=(await r.text()).slice(0,6000);}catch(e
                     f"<ul>{rel_rows or '<li>no gaps or failures journaled</li>'}</ul>"
                     f"<h2>Alerts</h2><ul>{alert_rows or '<li>no alerts</li>'}</ul>"
                     f"</main></body></html>").encode()
+            ctype = "text/html; charset=utf-8"
+        elif self.route() == "/assets/elf.css":
+            body, ctype = ELF_CSS.encode(), "text/css; charset=utf-8"
+        elif self.route() == "/assets/try.js":
+            body, ctype = TRY_JS.encode(), "text/javascript; charset=utf-8"
+        elif self.route() == "/api/status":
+            body, ctype = json.dumps(status_summary(record),
+                                     indent=2).encode(), "application/json"
+        elif self.route() == "/status":
+            st = status_summary(record)
+            age = st["last_patrol_age_seconds"]
+            age_txt = f"{age}s ago" if age is not None else "unknown"
+            body = (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
+                    f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>Elf status</title>"
+                    f"<link rel=stylesheet href=/assets/elf.css></head>"
+                    f"<body>{NAV}<main id=main tabindex=-1>"
+                    f"<h1>Elf status</h1>"
+                    f"<p class=src>Source: {html.escape(str(st['source']))} · "
+                    f"last patrol {html.escape(str(st['last_patrol_at']))} "
+                    f"({age_txt})</p>"
+                    f"<div class=statusgrid>"
+                    f"<div class=stat><b>${st['run_rate_month']}/mo</b>fleet run-rate</div>"
+                    f"<div class=stat><b>{st['apps']} apps · {st['machines']} machines</b>"
+                    f"{st['started']} started</div>"
+                    f"<div class=stat><b>{html.escape(str(st['budget_level']))}</b>budget level</div>"
+                    f"<div class=stat><b>{st['anomalies']}</b>anomalies flagged</div>"
+                    f"<div class=stat><b>{st['consecutive_failures']}</b>consecutive patrol failures</div>"
+                    f"</div><p>JSON: <a href='/api/status'>/api/status</a> · "
+                    f"<a href='/'>dashboard</a></p></main></body></html>").encode()
             ctype = "text/html; charset=utf-8"
         elif self.route() == "/healthz":
             body, ctype = b'{"ok": true}', "application/json"

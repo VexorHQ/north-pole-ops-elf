@@ -370,6 +370,13 @@ daily costs + reliability + alerts, `/api/brief`, `/api/forecast`,
 - **Design contract** (`DESIGN.md`): palette, type, radii, motion and
   voice locked, with the 10-signal AI-design audit scored 0.5/10.
   Dollar figures now use tabular numerals so columns do not jitter.
-- **Captions:** `demo-real.srt` scene captions for the demo video
-  (burned-in captions were already there; the sidecar is labelled as
-  scene captions over TTS narration, not a transcript).
+- **Strict CSP:** all CSS/JS moved to `/assets/elf.css` and
+  `/assets/try.js`; no inline scripts, styles, style attributes or
+  event handlers anywhere, so the policy is `script-src 'self';
+  style-src 'self'` with no `unsafe-inline`.
+- **Status page:** `/status` + `/api/status`, one screen: last
+  patrol age, fleet run-rate, budget level, anomalies, consecutive
+  patrol failures.
+- **Captions:** `demo-real.srt` is now a sentence transcript of the
+  exact narration script fed to the TTS, timed from the measured
+  duration of each synthesized sentence, labelled `[TTS narration]`.

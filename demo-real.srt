@@ -1,7 +1,24 @@
 1
-00:00:00,000 --> 00:00:23,200
-[Scene caption, TTS narration] Budget guard 50/80/100 percent: the elf's run-rate is 54 percent of its monthly budget.
+00:00:00,000 --> 00:00:05,625
+[TTS narration] This is North Pole Ops Elf, a personal agent living on a Fly dot i o Sprite.
 
 2
-00:00:23,200 --> 00:00:46,467
-[Scene caption, TTS narration] Judge timeline, filterable by app and kind: journal, alerts, actions, and daily costs in one place.
+00:00:05,625 --> 00:00:12,150
+[TTS narration] It patrols two apps across three regions through a Sprites connector, and the token never enters the Sprite.
+
+3
+00:00:12,150 --> 00:00:18,925
+[TTS narration] Every machine is priced. The fleet run rate is twenty seven cents a month, down from five dollars fifty.
+
+4
+00:00:18,925 --> 00:00:25,600
+[TTS narration] Round twelve adds a one screen status page: last patrol, budget level, anomalies, and failures.
+
+5
+00:00:25,600 --> 00:00:32,150
+[TTS narration] The dashboard now runs under a strict content security policy, with no inline scripts or styles.
+
+6
+00:00:32,150 --> 00:00:38,025
+[TTS narration] Narration is text to speech, labelled as such. The elf is awake, and cocoa is earned.
+

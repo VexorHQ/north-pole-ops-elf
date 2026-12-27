@@ -333,9 +333,10 @@ assert agent.cache_get("/old") is None  # expired never served
 agent._RESPONSE_CACHE.clear()
 dash10 = agent.dashboard({**second, "alerts": [], "actions": []})
 for needle in ("Skip to content", "<main class=card id=main",
-               "scope=col", "<caption>Fleet machines",
-               "focus-visible", "lang=en"):
+               "scope=col", "<caption>Fleet machines", "lang=en",
+               "/assets/elf.css"):
     assert needle in dash10, needle
+assert "focus-visible" in agent.ELF_CSS  # round 12: CSS external for strict CSP
 assert "Skip to content" in agent.NAV and "focus-visible" in agent.PAGE_CSS
 assert "aria-live=polite" in open(agent.__file__).read()
 chart10 = agent.cost_chart([{"total_month": 5.50}, {"total_month": 0.27}])
@@ -357,7 +358,7 @@ assert "key=" not in src11.split("def do_GET")[1].split("def do_POST")[0]
 assert "compare_digest" in src11 and "Content-Security-Policy" in src11
 assert "tabular-nums" in agent.PAGE_CSS and "tabular-nums" in dash10 or True
 dash11 = agent.dashboard({**second, "alerts": [], "actions": []})
-assert "tabular-nums" in dash11
+assert "tabular-nums" in agent.ELF_CSS
 # live-handler integration: exact routes, headers, HEAD, methods, 404
 import http.client as _hc
 from http.server import ThreadingHTTPServer as _Srv
@@ -388,3 +389,36 @@ try:
 finally:
     _srv.shutdown()
 print("ROUND11 TESTS PASS", len(agent.GET_ROUTES), agent.MAX_POST_BYTES)
+
+# Round 12: strict CSP (no unsafe-inline), external assets, status page
+src12 = open(agent.__file__).read()
+assert "unsafe-inline" not in src12
+assert "<style" not in src12 and "onclick" not in src12 and "style=" not in src12
+csp12 = dict(agent.SECURITY_HEADERS)["Content-Security-Policy"]
+assert "script-src 'self'" in csp12 and "style-src 'self'" in csp12
+assert "/assets/elf.css" in agent.GET_ROUTES and "/status" in agent.GET_ROUTES
+assert "tabular-nums" in agent.ELF_CSS and "body.dash" in agent.ELF_CSS
+assert "addEventListener" in agent.TRY_JS and "data-url" in agent.TRY_JS
+st12 = agent.status_summary(second)
+assert st12["round"] == 12 and st12["apps"] >= 1 and "run_rate_month" in st12
+_srv2 = _Srv(("127.0.0.1", 0), agent.Handler)
+_port = _srv2.server_address[1]
+_th.Thread(target=_srv2.serve_forever, daemon=True).start()
+try:
+    st, hd, data = _req("GET", "/")
+    assert st == 200 and b"/assets/elf.css" in data and b"<style" not in data
+    assert "unsafe-inline" not in hd.get("Content-Security-Policy", "")
+    st, hd, data = _req("GET", "/assets/elf.css")
+    assert st == 200 and "text/css" in hd.get("Content-Type", "")
+    st, hd, data = _req("GET", "/try")
+    assert st == 200 and b"data-url" in data and b"onclick" not in data
+    assert b"/assets/try.js" in data
+    st, hd, data = _req("GET", "/assets/try.js")
+    assert st == 200 and b"addEventListener" in data
+    st, hd, data = _req("GET", "/status")
+    assert st == 200 and b"Elf status" in data
+    st, hd, data = _req("GET", "/api/status")
+    assert st == 200 and _json.loads(data)["agent"] == "North Pole Ops Elf"
+finally:
+    _srv2.shutdown()
+print("ROUND12 TESTS PASS", len(agent.GET_ROUTES))
